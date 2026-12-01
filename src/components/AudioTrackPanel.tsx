@@ -369,7 +369,8 @@ export const AudioTrackPanel: React.FC<AudioTrackPanelProps> = ({
             {/* Original & Imported Audio Tracks */}
             <div className="space-y-2">
               {tracks.map((track, idx) => {
-                const isPreviewing = !activePreviewMixId && activePreviewAid === track.mpv_aid;
+                const isPreviewing =
+                  track.enabled && !activePreviewMixId && activePreviewAid === track.mpv_aid;
                 const isExternal = track.source_kind === 'external';
                 const offsetSec = track.offset_sec || 0;
                 const trimStart = track.trim_start || 0;
@@ -707,7 +708,7 @@ export const AudioTrackPanel: React.FC<AudioTrackPanelProps> = ({
                 </div>
 
                 {mixedTracks.map((mix) => {
-                  const isPreviewingMix = activePreviewMixId === mix.id;
+                  const isPreviewingMix = mix.enabled && activePreviewMixId === mix.id;
                   const resolvedIds = resolveMixSourceIds(mix, tracks);
                   const sourceSummary = resolvedIds
                     .map((id) => {

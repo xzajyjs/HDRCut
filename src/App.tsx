@@ -143,7 +143,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.8.1';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -265,6 +265,10 @@ export function App() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [skimmingEnabled, setSkimmingEnabled] = useState(false);
+
+  // Cached real audio waveforms keyed by `${filePath}#${audioIndex}`
+  const [audioWaveforms, setAudioWaveforms] = useState<Record<string, number[]>>({});
+  const waveformInFlightRef = useRef<Set<string>>(new Set());
 
   // Resizable workspace panel dimensions (persisted automatically in localStorage)
   const [layoutPrefs, setLayoutPrefs] = useState<LayoutPrefs>(loadLayoutPrefs);
@@ -1879,10 +1883,23 @@ export function App() {
   const handleTogglePause = useCallback(() => {
     if (!media) return;
     if (skimRef.current.active) {
-      handleSkimEnd(true);
+      // Skimming mode: commit playhead to current mouse hover position and toggle Play/Pause right there!
+      clearSkimTimer();
+      const targetTime = skimRef.current.currentSkimTime;
+      const wasPlaying = skimRef.current.wasPlaying;
+      skimRef.current.active = false;
+      const nextPaused = wasPlaying;
+      updateActiveTab((prev) => ({
+        ...prev,
+        playerState: { ...prev.playerState, time_pos: targetTime, paused: nextPaused },
+      }));
+      invoke('player_seek', { seconds: targetTime, exact: true })
+        .then(() => invoke('player_set_pause', { paused: nextPaused }))
+        .catch(() => {});
+      return;
     }
     invoke('player_toggle_pause').catch(() => {});
-  }, [media, handleSkimEnd]);
+  }, [media, clearSkimTimer, updateActiveTab]);
 
   const handleSeek = useCallback(
     (seconds: number, exact: boolean) => {
@@ -2020,6 +2037,101 @@ export function App() {
     invoke('player_set_hdr', { enabled: next }).catch(() => {});
   }, [playerState.hdr_passthrough, updateActiveTab]);
 
+  // Background real audio waveform extraction for every internal & external audio track in active tab
+  useEffect(() => {
+    if (!media) return;
+    for (const tr of activeTab.audioTracks) {
+      const srcPath = tr.source_kind === 'external' ? tr.file_path : media.file_path;
+      const aIdx = tr.source_kind === 'external' ? 0 : tr.audio_index;
+      if (!srcPath || aIdx < 0) continue;
+      const key = `${srcPath}#${aIdx}`;
+      if (audioWaveforms[key] || waveformInFlightRef.current.has(key)) continue;
+      waveformInFlightRef.current.add(key);
+      invoke<number[]>('extract_audio_waveform', {
+        filePath: srcPath,
+        audioIndex: aIdx,
+        numBins: 900,
+      })
+        .then((peaks) => {
+          setAudioWaveforms((prev) => (prev[key] ? prev : { ...prev, [key]: peaks }));
+        })
+        .catch(() => {
+          // ignore extraction failures
+        })
+        .finally(() => {
+          waveformInFlightRef.current.delete(key);
+        });
+    }
+  }, [media, activeTab.audioTracks, audioWaveforms]);
+
+  // Declarative real-time sync of active audio playback spec (handles uncheck mute, offset via AuxAudioCore, trim/cut silence gate & live mix!)
+  const activeAudioSpecJson = useMemo(() => {
+    if (!media) return null;
+    if (activeTab.activePreviewMixId) {
+      const mix = activeTab.mixedTracks.find((m) => m.id === activeTab.activePreviewMixId);
+      if (mix && mix.enabled) {
+        const srcIds = resolveMixSourceIds(mix, activeTab.audioTracks);
+        const mixSources = srcIds
+          .map((id) => activeTab.audioTracks.find((tr) => tr.id === id))
+          .filter((tr): tr is EditableAudioTrack => Boolean(tr && tr.mpv_aid > 0))
+          .map((tr) => ({
+            mpv_aid: tr.mpv_aid,
+            gain_db: resolveMixGainDb(mix, tr),
+            offset_sec: tr.offset_sec || 0,
+          }));
+        if (mixSources.length >= 2) {
+          return JSON.stringify({
+            mode: 'mix',
+            enabled: true,
+            mix_sources: mixSources,
+            mix_normalize: mix.normalize,
+          });
+        }
+      }
+      return JSON.stringify({ mode: 'none', enabled: false });
+    }
+
+    const activeTrack = activeTab.audioTracks.find((tr) => tr.mpv_aid === playerState.aid);
+    if (!activeTrack || !activeTrack.enabled) {
+      return JSON.stringify({ mode: 'none', enabled: false });
+    }
+
+    return JSON.stringify({
+      mode: 'single',
+      file_path:
+        activeTrack.source_kind === 'external' ? activeTrack.file_path || '' : media.file_path,
+      mpv_aid: activeTrack.mpv_aid,
+      is_external: activeTrack.source_kind === 'external',
+      enabled: true,
+      offset_sec: activeTrack.offset_sec || 0,
+      trim_start: activeTrack.trim_start || 0,
+      trim_end: activeTrack.trim_end ?? null,
+      source_duration: activeTrack.source_duration || media.duration || 0,
+      cut_ranges: (activeTrack.cut_ranges || []).map((c) => ({ start: c.start, end: c.end })),
+      mix_sources: [],
+      mix_normalize: false,
+    });
+  }, [
+    media,
+    activeTab.activePreviewMixId,
+    activeTab.mixedTracks,
+    activeTab.audioTracks,
+    playerState.aid,
+  ]);
+
+  useEffect(() => {
+    if (!media || !isNativeReady || !activeAudioSpecJson) return;
+    const timer = window.setTimeout(() => {
+      try {
+        const spec = JSON.parse(activeAudioSpecJson);
+        invoke('player_set_audio_playback_spec', { spec }).catch(() => {});
+      } catch {
+        // ignore
+      }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [media, isNativeReady, activeAudioSpecJson]);
+
   const applyMixToPlayer = useCallback(
     (mix: MixedAudioTrackConfig, trackList: EditableAudioTrack[]) => {
       const srcIds = resolveMixSourceIds(mix, trackList);
@@ -2043,19 +2155,16 @@ export function App() {
 
   const handleSelectPreviewAudio = useCallback(
     (aid: number) => {
-      const target = activeTab.audioTracks.find((tr) => tr.mpv_aid === aid);
       updateActiveTab((prev) => ({
         ...prev,
         activePreviewMixId: null,
+        audioTracks: prev.audioTracks.map((tr) =>
+          tr.mpv_aid === aid && !tr.enabled ? { ...tr, enabled: true } : tr
+        ),
         playerState: { ...prev.playerState, aid },
       }));
-      invoke('player_set_audio_track', { aid })
-        .then(() =>
-          invoke('player_set_audio_delay', { seconds: target?.offset_sec ?? 0 }).catch(() => {})
-        )
-        .catch(() => {});
     },
-    [activeTab.audioTracks, updateActiveTab]
+    [updateActiveTab]
   );
 
   const handlePreviewMixedTrack = useCallback(
@@ -2063,10 +2172,12 @@ export function App() {
       updateActiveTab((prev) => ({
         ...prev,
         activePreviewMixId: mix.id,
+        mixedTracks: prev.mixedTracks.map((m) =>
+          m.id === mix.id && !m.enabled ? { ...m, enabled: true } : m
+        ),
       }));
-      applyMixToPlayer(mix, activeTab.audioTracks);
     },
-    [activeTab.audioTracks, applyMixToPlayer, updateActiveTab]
+    [updateActiveTab]
   );
 
   const handleLivePreviewMixDraft = useCallback(
@@ -2221,10 +2332,32 @@ export function App() {
   const handleUpdateAudioTrack = useCallback(
     (id: string, patch: Partial<EditableAudioTrack>) => {
       recordHistory(patch.enabled !== undefined ? undefined : `audio-edit-${id}`);
-      updateActiveTab((prev) => ({
-        ...prev,
-        audioTracks: prev.audioTracks.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-      }));
+      updateActiveTab((prev) => {
+        const nextTracks = prev.audioTracks.map((t) => (t.id === id ? { ...t, ...patch } : t));
+        let nextAid = prev.playerState.aid;
+        let nextMixId = prev.activePreviewMixId;
+
+        if (patch.enabled === false) {
+          const toggled = nextTracks.find((t) => t.id === id);
+          if (!nextMixId && toggled && toggled.mpv_aid === prev.playerState.aid) {
+            const fallback = nextTracks.find((t) => t.enabled);
+            nextAid = fallback ? fallback.mpv_aid : 0;
+          }
+        } else if (patch.enabled === true) {
+          const toggled = nextTracks.find((t) => t.id === id);
+          if (!nextMixId && toggled && (prev.playerState.aid <= 0 || !prev.audioTracks.some((t) => t.enabled))) {
+            nextAid = toggled.mpv_aid;
+            nextMixId = null;
+          }
+        }
+
+        return {
+          ...prev,
+          activePreviewMixId: nextMixId,
+          audioTracks: nextTracks,
+          playerState: { ...prev.playerState, aid: nextAid },
+        };
+      });
     },
     [recordHistory, updateActiveTab]
   );
@@ -2240,40 +2373,12 @@ export function App() {
         return;
       }
 
-      const nextTracks = activeTab.audioTracks.map((tr) =>
-        tr.id === id ? { ...tr, ...patch } : tr
-      );
       updateActiveTab((prev) => ({
         ...prev,
         audioTracks: prev.audioTracks.map((tr) => (tr.id === id ? { ...tr, ...patch } : tr)),
       }));
-
-      // Live audio-delay / live mix refresh when dragging an audio track's offset
-      if (patch.offset_sec !== undefined) {
-        if (activeTab.activePreviewMixId) {
-          const activeMix = activeTab.mixedTracks.find(
-            (m) => m.id === activeTab.activePreviewMixId
-          );
-          if (activeMix && resolveMixSourceIds(activeMix, nextTracks).includes(id)) {
-            applyMixToPlayer(activeMix, nextTracks);
-          }
-        } else {
-          const target = nextTracks.find((tr) => tr.id === id);
-          if (target && target.mpv_aid === playerState.aid) {
-            invoke('player_set_audio_delay', { seconds: patch.offset_sec }).catch(() => {});
-          }
-        }
-      }
     },
-    [
-      activeTab.audioTracks,
-      activeTab.activePreviewMixId,
-      activeTab.mixedTracks,
-      playerState.aid,
-      applyMixToPlayer,
-      recordHistory,
-      updateActiveTab,
-    ]
+    [recordHistory, updateActiveTab]
   );
 
   const handleResetAudioTrackTimeline = useCallback(
@@ -2286,36 +2391,14 @@ export function App() {
         sync_with_video: true,
         cut_ranges: [],
       };
-      const nextTracks = activeTab.audioTracks.map((tr) =>
-        tr.id === id ? { ...tr, ...resetPatch } : tr
-      );
       updateActiveTab((prev) => ({
         ...prev,
         audioTracks: prev.audioTracks.map((tr) =>
           tr.id === id ? { ...tr, ...resetPatch } : tr
         ),
       }));
-      if (activeTab.activePreviewMixId) {
-        const activeMix = activeTab.mixedTracks.find((m) => m.id === activeTab.activePreviewMixId);
-        if (activeMix && resolveMixSourceIds(activeMix, nextTracks).includes(id)) {
-          applyMixToPlayer(activeMix, nextTracks);
-        }
-      } else {
-        const target = nextTracks.find((tr) => tr.id === id);
-        if (target && target.mpv_aid === playerState.aid) {
-          invoke('player_set_audio_delay', { seconds: 0 }).catch(() => {});
-        }
-      }
     },
-    [
-      activeTab.audioTracks,
-      activeTab.activePreviewMixId,
-      activeTab.mixedTracks,
-      playerState.aid,
-      applyMixToPlayer,
-      recordHistory,
-      updateActiveTab,
-    ]
+    [recordHistory, updateActiveTab]
   );
 
   const handleCutAudioTrackRange = useCallback(
@@ -2376,7 +2459,16 @@ export function App() {
       recordHistory();
       updateActiveTab((prev) => ({
         ...prev,
+        activePreviewMixId: enabled ? prev.activePreviewMixId : null,
         audioTracks: prev.audioTracks.map((tr) => ({ ...tr, enabled })),
+        playerState: {
+          ...prev.playerState,
+          aid: enabled
+            ? prev.playerState.aid > 0
+              ? prev.playerState.aid
+              : prev.audioTracks[0]?.mpv_aid ?? 1
+            : 0,
+        },
       }));
     },
     [activeTab.audioTracks.length, recordHistory, updateActiveTab]
@@ -3946,6 +4038,8 @@ export function App() {
         skimmingEnabled={skimmingEnabled}
         audioTracks={activeTab.audioTracks}
         mixedTracks={activeTab.mixedTracks}
+        audioWaveforms={audioWaveforms}
+        mediaFilePath={media?.file_path || ''}
         supportsAudioEdit={formatCaps.supportsAudioEdit}
         activePreviewAid={playerState.aid}
         activePreviewMixId={activeTab.activePreviewMixId ?? null}

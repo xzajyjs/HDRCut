@@ -965,9 +965,149 @@ pub async fn probe_keyframes_near(
     Ok(kfs)
 }
 
+/// Downsamples raw 16-bit signed mono PCM samples into `num_bins` normalized peak values (`0.0..=1.0`).
+fn downsample_peaks(chunk_peaks: &[u16], num_bins: usize) -> Vec<f32> {
+    let bins = num_bins.clamp(64, 4096);
+    if chunk_peaks.is_empty() {
+        return vec![0.0; bins];
+    }
+    let mut out = vec![0.0f32; bins];
+    let total = chunk_peaks.len();
+    let mut global_max: f32 = 1.0;
+
+    for b in 0..bins {
+        let start = (b * total) / bins;
+        let end = (((b + 1) * total) / bins).max(start + 1).min(total);
+        let mut peak: u16 = 0;
+        for &v in &chunk_peaks[start..end] {
+            if v > peak {
+                peak = v;
+            }
+        }
+        let val = peak as f32;
+        if val > global_max {
+            global_max = val;
+        }
+        out[b] = val;
+    }
+
+    // Normalize relative to peak amplitude with gentle perceptual compression (pow 0.78)
+    // so both quiet dialogue and loud transients remain clearly readable on the timeline.
+    for v in &mut out {
+        let norm = (*v / global_max).clamp(0.0, 1.0);
+        *v = if norm > 0.001 { norm.powf(0.78) } else { 0.0 };
+    }
+    out
+}
+
+/// Fast non-blocking real audio waveform peak extractor using FFmpeg (`-vn -sn -dn -ac 1 -ar 1000 -f s16le`).
+/// Decodes ~30 minutes of audio in < 1 second without ever decoding video frames.
+pub async fn extract_audio_waveform(
+    file_path: &str,
+    audio_index: usize,
+    num_bins: usize,
+) -> Result<Vec<f32>, String> {
+    let ffmpeg = crate::bins::find_binary("ffmpeg")
+        .ok_or_else(|| "未检测到 ffmpeg，无法提取音轨波形".to_string())?;
+
+    let mut cmd = tokio::process::Command::new(&ffmpeg);
+    cmd.args([
+        "-v",
+        "error",
+        "-nostdin",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-i",
+        file_path,
+        "-map",
+        &format!("0:a:{audio_index}"),
+        "-ac",
+        "1",
+        "-ar",
+        "1000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动波形提取 ffmpeg 失败: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 ffmpeg 波形输出流".to_string())?;
+
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut leftover: Option<u8> = None;
+    let mut chunk_peaks: Vec<u16> = Vec::with_capacity(8192);
+    let mut acc_peak: u16 = 0;
+    let mut acc_count: usize = 0;
+    const GROUP_SAMPLES: usize = 64; // 64ms per intermediate bucket at 1000 Hz
+
+    loop {
+        let n = stdout
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("读取波形 PCM 流失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let mut idx = 0;
+        if let Some(prev_byte) = leftover.take() {
+            let sample = i16::from_le_bytes([prev_byte, buf[0]]);
+            let mag = sample.unsigned_abs();
+            if mag > acc_peak {
+                acc_peak = mag;
+            }
+            acc_count += 1;
+            if acc_count >= GROUP_SAMPLES {
+                chunk_peaks.push(acc_peak);
+                acc_peak = 0;
+                acc_count = 0;
+            }
+            idx = 1;
+        }
+        while idx + 1 < n {
+            let sample = i16::from_le_bytes([buf[idx], buf[idx + 1]]);
+            let mag = sample.unsigned_abs();
+            if mag > acc_peak {
+                acc_peak = mag;
+            }
+            acc_count += 1;
+            if acc_count >= GROUP_SAMPLES {
+                chunk_peaks.push(acc_peak);
+                acc_peak = 0;
+                acc_count = 0;
+            }
+            idx += 2;
+        }
+        if idx < n {
+            leftover = Some(buf[idx]);
+        }
+    }
+    if acc_count > 0 {
+        chunk_peaks.push(acc_peak);
+    }
+
+    let _ = child.wait().await;
+    Ok(downsample_peaks(&chunk_peaks, num_bins))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{extract_track_title, parse_subtitle_filename_meta};
+    use super::{downsample_peaks, extract_track_title, parse_subtitle_filename_meta};
     use serde_json::json;
 
     #[test]
@@ -1037,5 +1177,17 @@ mod tests {
             parse_subtitle_filename_meta("plain_subtitle"),
             ("plain_subtitle".to_string(), None)
         );
+    }
+
+    #[test]
+    fn test_downsample_waveform_peaks() {
+        let raw: Vec<u16> = (0..1000)
+            .map(|i| if i < 250 { 0 } else if i < 500 { 16384 } else { 32767 })
+            .collect();
+        let bins = downsample_peaks(&raw, 100);
+        assert_eq!(bins.len(), 100);
+        assert!(bins[10] < 0.01, "silent start bin should be ~0");
+        assert!(bins[35] > 0.45 && bins[35] < 0.85, "mid amplitude bin: {}", bins[35]);
+        assert!((bins[75] - 1.0).abs() < 0.01, "max amplitude bin should normalize to 1.0");
     }
 }

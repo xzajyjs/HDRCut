@@ -431,6 +431,20 @@ impl LibMpv {
         if rc >= 0 { Some(val) } else { None }
     }
 
+    pub fn get_prop_f64(&self, ctx: MpvHandle, name: &str) -> Option<f64> {
+        let c_name = CString::new(name).ok()?;
+        let mut val: f64 = 0.0;
+        let rc = unsafe {
+            (self.get_property)(
+                ctx,
+                c_name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                (&mut val as *mut f64).cast::<c_void>(),
+            )
+        };
+        if rc >= 0 { Some(val) } else { None }
+    }
+
     pub fn run_command(&self, ctx: MpvHandle, args: &[&str]) -> Result<(), String> {
         let c_args: Vec<CString> = args
             .iter()

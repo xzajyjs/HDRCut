@@ -7,6 +7,30 @@ This project follows Semantic Versioning:
 
 ---
 
+## [1.8.1] - 2026-12-01
+
+### English
+- **Real Audio Waveforms on Multi-Track Timeline**:
+  - Added fast background FFmpeg waveform peak extraction (`-vn -sn -dn`) and Retina Canvas 2D waveform rendering inside every internal, external, and mixed audio track lane — waveforms move, trim, and zoom in lockstep with your timeline edits.
+- **Skimming Spacebar Commit-at-Cursor**:
+  - Pressing `Space` while hovering the timeline in **Skimming** mode now immediately jumps the playhead to the cursor position and toggles Play/Pause right there instead of snapping back to the old playhead anchor.
+- **Fixed Audio Preview Bugs (Uncheck Mute, Shifted Audio Playback & Trimmed Silence)**:
+  - **Unchecking Audio Tracks Immediately Mutes Playback**: Disabling/unchecking the active audio track (or all audio tracks) now immediately switches to the next enabled track or silences `libmpv` playback; re-checking restores audio automatically.
+  - **Deadlock-Free Shifted Audio Playback (`offset_sec`)**: Introduced a dedicated lightweight audio-only `libmpv` handle (`vid=no, vo=null`) for offset audio tracks so dragging an audio track by any amount (even minutes on 100GB 4K HDR videos) plays smoothly in sync without ever stalling video demuxing.
+  - **Exact Silence Outside Trimmed & Independently Cut Regions**: Added real-time 30Hz playback audio gating inside `MpvPlayer` so areas outside `[offset + trim_start, offset + trim_end]` or inside per-track independent cut ranges are completely silent during preview playback.
+
+### 中文
+- **时间轴每条音轨展示真实音频波形**：
+  - 新增后台极速 FFmpeg 音轨波形提取（跳过视频解码 `-vn -sn -dn`）与高分屏 Canvas 2D 实时波形绘制，每条内封音轨、外挂音轨及混合音轨均展示对应的真实波形，并随时间轴缩放、偏移拖动与首尾裁剪同步变化。
+- **优化浏览预览（Skimming）模式下的空格交互**：
+  - 开启「浏览预览」并将鼠标悬停在时间轴某位置时，按下空格键会直接将播放头移动至当前鼠标位置并在此处暂停/继续播放，不再跳回原播放头位置。
+- **彻底修复 3 项音轨预览播放 Bug**：
+  - **修复关闭音轨后播放仍有声音**：取消勾选当前播放的音轨（或关闭全部音轨）后立即自动切换至其他已启用音轨或静音关闭音频输出；重新勾选时自动恢复出声。
+  - **修复音轨偏移后无法正常播放**：引入独立纯音频 `libmpv` 播放引擎（`vid=no`）承载偏移音轨播放，彻底消除大码率 4K 视频单解复用器缓冲死锁，无论偏移几秒还是几十分钟，画面与音频均流畅同步播放。
+  - **修复音轨首尾裁剪后无音轨区域仍有声音**：在原生播放器事件循环内加入实时音频门控（静音门），预览播放经过音轨开头/结尾已裁剪区域或单轨独立剪掉区间时严格保持静音。
+
+---
+
 ## [1.8.0] - 2026-12-01
 
 ### English

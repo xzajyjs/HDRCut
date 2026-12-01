@@ -41,6 +41,8 @@ interface TimelineProps {
   skimmingEnabled: boolean;
   audioTracks: EditableAudioTrack[];
   mixedTracks: MixedAudioTrackConfig[];
+  audioWaveforms: Record<string, number[]>;
+  mediaFilePath: string;
   supportsAudioEdit: boolean;
   activePreviewAid: number;
   activePreviewMixId: string | null;
@@ -81,6 +83,86 @@ type AudioDragState = {
 const TRACK_HEADER_W = 168;
 const PAD_X = 10;
 
+interface AudioWaveformCanvasProps {
+  peaks?: number[];
+  widthPx: number;
+  srcDur: number;
+  offsetSec: number;
+  visTimeStart: number;
+  visTimeEnd: number;
+  color: string;
+}
+
+/** Renders real audio waveform peaks sliced accurately to the visible trimmed & offset clip window. */
+const AudioWaveformCanvas: React.FC<AudioWaveformCanvasProps> = ({
+  peaks,
+  widthPx,
+  srcDur,
+  offsetSec,
+  visTimeStart,
+  visTimeEnd,
+  color,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const w = Math.max(2, Math.floor(widthPx));
+    const h = 34;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    const midY = h / 2;
+    if (!peaks || peaks.length === 0 || srcDur <= 0.01 || visTimeEnd <= visTimeStart) {
+      // Subtle center baseline while waveform extracts in background
+      ctx.fillStyle = color;
+      ctx.globalAlpha = 0.25;
+      ctx.fillRect(0, midY - 0.5, w, 1);
+      return;
+    }
+
+    const n = peaks.length;
+    const barStep = 2; // crisp 1.5px bar + 0.5px gap every 2px
+    const barW = 1.5;
+    const span = visTimeEnd - visTimeStart;
+    ctx.fillStyle = color;
+
+    for (let x = 0; x < w; x += barStep) {
+      const t0 = visTimeStart + (x / w) * span;
+      const t1 = visTimeStart + (Math.min(w, x + barStep) / w) * span;
+      const src0 = t0 - offsetSec;
+      const src1 = t1 - offsetSec;
+      if (src1 < 0 || src0 > srcDur) continue;
+
+      const idx0 = Math.max(0, Math.min(n - 1, Math.floor((src0 / srcDur) * n)));
+      const idx1 = Math.max(idx0, Math.min(n - 1, Math.ceil((src1 / srcDur) * n)));
+      let peak = 0;
+      for (let i = idx0; i <= idx1; i++) {
+        if (peaks[i] > peak) peak = peaks[i];
+      }
+      const amp = Math.max(1, peak * (h * 0.44));
+      ctx.globalAlpha = 0.35 + peak * 0.55;
+      ctx.fillRect(x, midY - amp, barW, amp * 2);
+    }
+  }, [peaks, widthPx, srcDur, offsetSec, visTimeStart, visTimeEnd, color]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="pointer-events-none absolute inset-0 w-full h-full"
+    />
+  );
+};
+
 /**
  * Multi-Track Hardware-Accelerated NLE Timeline:
  * - Video Track (V1): 60fps Canvas 2D with 10,000+ I-frame ticks, kept/removed ranges & edge handles.
@@ -102,6 +184,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   skimmingEnabled,
   audioTracks,
   mixedTracks,
+  audioWaveforms,
+  mediaFilePath,
   supportsAudioEdit,
   activePreviewAid,
   activePreviewMixId,
@@ -845,7 +929,8 @@ export const Timeline: React.FC<TimelineProps> = ({
           {duration > 0 &&
             audioTracks.map((track, idx) => {
               const isExternal = track.source_kind === 'external';
-              const isPreviewing = !activePreviewMixId && activePreviewAid === track.mpv_aid;
+              const isPreviewing =
+                track.enabled && !activePreviewMixId && activePreviewAid === track.mpv_aid;
               const isSynced = track.sync_with_video !== false;
               const srcDur =
                 track.source_duration && track.source_duration > 0.1
@@ -864,6 +949,18 @@ export const Timeline: React.FC<TimelineProps> = ({
               const visLeft = Math.max(0, x1);
               const visRight = Math.min(trackWidth, x2);
               const visWidth = Math.max(0, visRight - visLeft);
+              const visTimeStart =
+                usableWidth > 0
+                  ? clampedViewStart + ((visLeft - PAD_X) / usableWidth) * viewDuration
+                  : clipStart;
+              const visTimeEnd =
+                usableWidth > 0
+                  ? clampedViewStart + ((visRight - PAD_X) / usableWidth) * viewDuration
+                  : clipEnd;
+              const wfKey = isExternal
+                ? `${track.file_path || ''}#0`
+                : `${mediaFilePath}#${track.audio_index}`;
+              const waveformPeaks = audioWaveforms[wfKey];
 
               const cutList = track.cut_ranges || [];
               const hasEdits =
@@ -1003,13 +1100,15 @@ export const Timeline: React.FC<TimelineProps> = ({
                             : 'bg-gradient-to-b from-sky-500/28 to-cyan-600/18 border-cyan-400/50 hover:border-cyan-300/80'
                         }`}
                       >
-                        {/* Subtle center waveform bar texture */}
-                        <div
-                          className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-3 opacity-35"
-                          style={{
-                            backgroundImage:
-                              'repeating-linear-gradient(90deg, rgba(255,255,255,0.55) 0px, rgba(255,255,255,0.55) 1px, transparent 1px, transparent 5px)',
-                          }}
+                        {/* Real FFmpeg-extracted Audio Waveform Canvas */}
+                        <AudioWaveformCanvas
+                          peaks={waveformPeaks}
+                          widthPx={visWidth}
+                          srcDur={srcDur}
+                          offsetSec={offsetSec}
+                          visTimeStart={visTimeStart}
+                          visTimeEnd={visTimeEnd}
+                          color={isExternal ? '#34d399' : '#38bdf8'}
                         />
 
                         {/* Clip Label + Live Offset/Trim Badge */}
@@ -1115,10 +1214,48 @@ export const Timeline: React.FC<TimelineProps> = ({
           {/* M1..Mn — Mixed Audio Track Preview Lanes */}
           {duration > 0 &&
             mixedTracks.map((mix, mIdx) => {
-              const isPreviewingMix = activePreviewMixId === mix.id;
+              const isPreviewingMix = mix.enabled && activePreviewMixId === mix.id;
               const x1 = Math.max(0, timeToX(0));
               const x2 = Math.min(trackWidth, timeToX(duration));
               const w = Math.max(0, x2 - x1);
+              // Combine source track waveforms into a mixed envelope when available
+              const srcTrackIds = mix.source_track_ids?.length
+                ? mix.source_track_ids
+                : audioTracks
+                    .filter(
+                      (tr) =>
+                        tr.source_kind === 'internal' &&
+                        mix.source_audio_indices.includes(tr.audio_index)
+                    )
+                    .map((tr) => tr.id);
+              const srcWaveforms = srcTrackIds
+                .map((sid) => audioTracks.find((tr) => tr.id === sid))
+                .filter((tr): tr is EditableAudioTrack => Boolean(tr))
+                .map((tr) =>
+                  audioWaveforms[
+                    tr.source_kind === 'external'
+                      ? `${tr.file_path || ''}#0`
+                      : `${mediaFilePath}#${tr.audio_index}`
+                  ]
+                )
+                .filter((wf): wf is number[] => Boolean(wf && wf.length > 0));
+              const combinedPeaks =
+                srcWaveforms.length > 0
+                  ? srcWaveforms[0].map((_, i) =>
+                      Math.min(
+                        1,
+                        srcWaveforms.reduce((acc, wf) => Math.max(acc, wf[i] || 0), 0)
+                      )
+                    )
+                  : undefined;
+              const mixVisStart =
+                usableWidth > 0
+                  ? clampedViewStart + ((x1 - PAD_X) / usableWidth) * viewDuration
+                  : 0;
+              const mixVisEnd =
+                usableWidth > 0
+                  ? clampedViewStart + ((x2 - PAD_X) / usableWidth) * viewDuration
+                  : duration;
 
               return (
                 <div
@@ -1164,14 +1301,23 @@ export const Timeline: React.FC<TimelineProps> = ({
                     {w > 1 && (
                       <div
                         style={{ left: `${x1}px`, width: `${w}px` }}
-                        className={`absolute top-1 bottom-1 rounded-md border flex items-center px-2.5 text-[10px] ${
+                        className={`absolute top-1 bottom-1 rounded-md border overflow-hidden flex items-center px-2.5 text-[10px] ${
                           isPreviewingMix
                             ? 'bg-gradient-to-r from-violet-500/35 to-cyan-500/25 border-violet-400/70 text-violet-100'
                             : 'bg-gradient-to-r from-violet-500/20 to-cyan-500/15 border-violet-400/35 text-violet-200/85'
                         }`}
                       >
-                        <Volume2 className="w-3 h-3 mr-1.5 text-violet-300 shrink-0" />
-                        <span className="truncate">{mix.title}</span>
+                        <AudioWaveformCanvas
+                          peaks={combinedPeaks}
+                          widthPx={w}
+                          srcDur={duration}
+                          offsetSec={0}
+                          visTimeStart={mixVisStart}
+                          visTimeEnd={mixVisEnd}
+                          color="#c084fc"
+                        />
+                        <Volume2 className="relative z-10 w-3 h-3 mr-1.5 text-violet-300 shrink-0" />
+                        <span className="relative z-10 truncate drop-shadow">{mix.title}</span>
                       </div>
                     )}
                     {globalRemovedIntervals.map((rem, rIdx) => {

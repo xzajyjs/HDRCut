@@ -18,10 +18,10 @@ use exporter::{
     ExtractSubtitleItem,
 };
 use media_probe::{
-    probe_external_audio, probe_external_subtitle, probe_keyframes_near, probe_media,
-    ExternalAudioInfo, ExternalSubtitleInfo, MediaInfo,
+    extract_audio_waveform as probe_audio_waveform, probe_external_audio, probe_external_subtitle,
+    probe_keyframes_near, probe_media, ExternalAudioInfo, ExternalSubtitleInfo, MediaInfo,
 };
-use mpv_player::{MpvPlayer, PreviewMixSource};
+use mpv_player::{AudioPlaybackSpec, MpvPlayer, PreviewMixSource};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
@@ -146,8 +146,28 @@ async fn player_frame_step(state: State<'_, AppState>, forward: bool) -> Result<
 }
 
 #[tauri::command]
+async fn extract_audio_waveform(
+    file_path: String,
+    audio_index: usize,
+    num_bins: Option<usize>,
+) -> Result<Vec<f32>, String> {
+    probe_audio_waveform(&file_path, audio_index, num_bins.unwrap_or(800)).await
+}
+
+#[tauri::command]
 async fn player_set_audio_track(state: State<'_, AppState>, aid: i64) -> Result<(), String> {
     state.player.set_audio_track(aid)
+}
+
+#[tauri::command]
+async fn player_set_audio_playback_spec(
+    state: State<'_, AppState>,
+    spec: AudioPlaybackSpec,
+) -> Result<(), String> {
+    let player = state.player.clone();
+    tokio::task::spawn_blocking(move || player.set_audio_playback_spec(spec))
+        .await
+        .map_err(|e| format!("更新音频播放状态失败: {e}"))?
 }
 
 #[tauri::command]
@@ -375,6 +395,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_tool_status,
             analyze_media,
+            extract_audio_waveform,
             probe_external_audio_file,
             probe_external_subtitle_file,
             get_keyframes_near,
@@ -388,6 +409,7 @@ pub fn run() {
             player_seek_relative,
             player_frame_step,
             player_set_audio_track,
+            player_set_audio_playback_spec,
             player_set_audio_delay,
             player_set_audio_mix,
             player_set_subtitle_track,
