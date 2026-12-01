@@ -101,7 +101,7 @@ fn normalize_proxy_url(raw: &str) -> Option<String> {
 
 /// Detect active proxy on macOS (checks env vars first, then `scutil --proxy` for GUI .app launches).
 #[cfg(target_os = "macos")]
-async fn detect_proxy_arg() -> Option<String> {
+pub(crate) async fn detect_proxy_arg() -> Option<String> {
     for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
         if let Ok(val) = std::env::var(key) {
             if let Some(norm) = normalize_proxy_url(&val) {
@@ -159,7 +159,7 @@ async fn detect_proxy_arg() -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn detect_proxy_arg() -> Option<String> {
+pub(crate) async fn detect_proxy_arg() -> Option<String> {
     for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
         if let Ok(val) = std::env::var(key) {
             if let Some(norm) = normalize_proxy_url(&val) {

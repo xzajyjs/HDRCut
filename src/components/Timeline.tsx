@@ -14,6 +14,7 @@ import {
   Scissors,
   RotateCcw,
   Layers,
+  ScanSearch,
   X,
 } from 'lucide-react';
 import type {
@@ -22,6 +23,7 @@ import type {
   EditableAudioTrack,
   ExportSegment,
   MixedAudioTrackConfig,
+  MosaicTrack,
 } from '../types/media';
 import { formatTimecode } from '../utils/timecode';
 import { snapToNearestKeyframe } from '../utils/segments';
@@ -41,6 +43,8 @@ interface TimelineProps {
   skimmingEnabled: boolean;
   audioTracks: EditableAudioTrack[];
   mixedTracks: MixedAudioTrackConfig[];
+  mosaicTracks?: MosaicTrack[];
+  selectedMosaicId?: string | null;
   audioWaveforms: Record<string, number[]>;
   mediaFilePath: string;
   supportsAudioEdit: boolean;
@@ -63,6 +67,7 @@ interface TimelineProps {
   onRemoveAudioTrackCut: (id: string, cutId: string) => void;
   onPreviewAudioTrack: (mpvAid: number) => void;
   onPreviewMixedTrack: (mix: MixedAudioTrackConfig) => void;
+  onSelectMosaicTrack?: (id: string, jumpToStart?: boolean) => void;
 }
 
 type VideoDragMode =
@@ -184,6 +189,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   skimmingEnabled,
   audioTracks,
   mixedTracks,
+  mosaicTracks = [],
+  selectedMosaicId = null,
   audioWaveforms,
   mediaFilePath,
   supportsAudioEdit,
@@ -202,6 +209,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   onRemoveAudioTrackCut,
   onPreviewAudioTrack,
   onPreviewMixedTrack,
+  onSelectMosaicTrack,
 }) => {
   const { t } = useI18n();
   const rulerCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -1336,6 +1344,64 @@ export const Timeline: React.FC<TimelineProps> = ({
                 </div>
               );
             })}
+
+          {/* Dynamic Object Mosaic FX Lane (v2.0) */}
+          {duration > 0 && mosaicTracks.length > 0 && (
+            <div className="flex h-[32px] border-t border-white/[0.06] bg-[#0e0c14]">
+              <div
+                style={{ width: `${TRACK_HEADER_W}px` }}
+                className="shrink-0 px-2.5 flex items-center justify-between gap-1.5 border-r border-white/[0.07] bg-[#120f1c]"
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold font-mono shrink-0">
+                    FX
+                  </span>
+                  <ScanSearch className="w-3 h-3 text-amber-400 shrink-0" />
+                  <span className="text-[10px] font-medium text-amber-200/90 truncate">
+                    {t('mosaic.timelineLane')}
+                  </span>
+                </div>
+                <span className="text-[9px] font-mono text-zinc-500 shrink-0">
+                  {mosaicTracks.filter((m) => m.enabled).length}
+                </span>
+              </div>
+
+              <div
+                className="flex-1 min-w-0 relative overflow-hidden bg-[#0c0a12]"
+                onMouseMove={handleTrackSurfaceHover}
+                onClick={handleTrackSurfaceBackgroundClick}
+              >
+                {mosaicTracks.map((mt) => {
+                  const mx1 = Math.max(0, timeToX(mt.startTime));
+                  const mx2 = Math.min(trackWidth, timeToX(mt.endTime));
+                  const mw = Math.max(8, mx2 - mx1);
+                  if (mx2 < 0 || mx1 > trackWidth) return null;
+                  const isSel = selectedMosaicId === mt.id;
+                  return (
+                    <button
+                      key={mt.id}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectMosaicTrack?.(mt.id, true);
+                      }}
+                      style={{ left: `${mx1}px`, width: `${mw}px` }}
+                      title={`${mt.name} (${formatTimecode(mt.startTime, false)} → ${formatTimecode(mt.endTime, false)})`}
+                      className={`absolute top-1 bottom-1 rounded-md border px-1.5 flex items-center text-[10px] font-medium truncate cursor-pointer transition-all ${
+                        !mt.enabled
+                          ? 'bg-zinc-700/30 border-zinc-600/40 text-zinc-500 opacity-50'
+                          : isSel
+                          ? 'bg-amber-500/35 border-amber-300 text-amber-50 shadow-[0_0_10px_rgba(251,191,36,0.35)] z-20'
+                          : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/50 text-amber-200 z-10'
+                      }`}
+                    >
+                      <span className="truncate">{mt.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Continuous Full-Height Playhead & Hover/Skimmer Overlay spanning Ruler + Video + All Audio/Mix Tracks */}

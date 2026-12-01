@@ -4,11 +4,15 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { Scissors, Volume2, Subtitles } from 'lucide-react';
+import { Scissors, Volume2, Subtitles, ScanSearch } from 'lucide-react';
 
 import type {
   AdvancedExportConfig,
+  AiModelProgressEvent,
+  AiModelStatus,
+  CapturedFrame,
   CutRange,
+  DetectedObject,
   EditableAudioTrack,
   EditableSubtitleTrack,
   ExportProgressEvent,
@@ -18,9 +22,13 @@ import type {
   MediaInfo,
   MissingMediaItem,
   MixedAudioTrackConfig,
+  MosaicTrack,
+  NormalizedBox,
   PlayerStateEvent,
   TabSession,
   ToolStatus,
+  TrackProgressEvent,
+  TrackResult,
   UpdateCheckResult,
   UpdateProgressEvent,
 } from './types/media';
@@ -53,6 +61,11 @@ import { UpdateModal } from './components/UpdateModal';
 import { MissingMediaModal } from './components/MissingMediaModal';
 import { ExportModal } from './components/ExportModal';
 import { UnsavedChangesModal } from './components/UnsavedChangesModal';
+import { MosaicPanel } from './components/MosaicPanel';
+import {
+  MosaicViewportOverlay,
+  type MosaicOverlayMode,
+} from './components/MosaicViewportOverlay';
 import { useI18n } from './i18n';
 
 const INITIAL_PLAYER_STATE: PlayerStateEvent = {
@@ -83,6 +96,7 @@ function createEmptyTab(defaultOutputDir = ''): TabSession {
     audioTracks: [],
     mixedTracks: [],
     subtitleTracks: [],
+    mosaicTracks: [],
     activePreviewMixId: null,
     outputDir: defaultOutputDir,
     exportFormat: 'mkv',
@@ -147,7 +161,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '1.8.3';
+const APP_VERSION = '2.0.0';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -225,6 +239,10 @@ function cloneTabsForHistory(list: TabSession[]): TabSession[] {
       gains_by_id: m.gains_by_id ? { ...m.gains_by_id } : undefined,
     })),
     subtitleTracks: tab.subtitleTracks.map((s) => ({ ...s })),
+    mosaicTracks: (tab.mosaicTracks || []).map((mo) => ({
+      ...mo,
+      keyframes: mo.keyframes.map((k) => ({ ...k })),
+    })),
   }));
 }
 
@@ -261,12 +279,31 @@ function loadAutoUpdatePref(): boolean {
 }
 
 export function App() {
-  const { t, needsLanguageSetup } = useI18n();
+  const { t, locale, needsLanguageSetup } = useI18n();
   const [toolStatus, setToolStatus] = useState<ToolStatus | null>(null);
   const [isNativeReady, setIsNativeReady] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+
+  // Dynamic Object Mosaic (HDRCut 2.0) state
+  const [aiModelStatus, setAiModelStatus] = useState<AiModelStatus | null>(null);
+  const [aiModelProgress, setAiModelProgress] = useState<AiModelProgressEvent | null>(null);
+  const [isDownloadingAiModels, setIsDownloadingAiModels] = useState(false);
+  const [isTrackingMosaic, setIsTrackingMosaic] = useState(false);
+  const [trackProgress, setTrackProgress] = useState<TrackProgressEvent | null>(null);
+  const [trackDirection, setTrackDirection] = useState<'bidirectional' | 'forward'>('bidirectional');
+  const [stopOnSceneCut, setStopOnSceneCut] = useState(true);
+  const [selectedMosaicId, setSelectedMosaicId] = useState<string | null>(null);
+  const [mosaicOverlay, setMosaicOverlay] = useState<{
+    mode: MosaicOverlayMode;
+    frame: CapturedFrame;
+    anchorTime: number;
+    detectedObjects: DetectedObject[];
+    isDetecting: boolean;
+    initialBox: NormalizedBox | null;
+    adjustTrackId?: string;
+  } | null>(null);
   const [pendingCloseAction, setPendingCloseAction] = useState<{
     kind: 'video' | 'tab' | 'window';
     tabId?: string;
@@ -1180,6 +1217,14 @@ export function App() {
                   }))
                 : [],
               subtitleTracks: rebuiltSubs,
+              mosaicTracks: Array.isArray(st.mosaic_tracks)
+                ? st.mosaic_tracks.map((mo) => ({
+                    ...mo,
+                    keyframes: Array.isArray(mo.keyframes)
+                      ? mo.keyframes.map((k) => ({ ...k }))
+                      : [],
+                  }))
+                : [],
               outputDir: st.output_dir || getDirName(info.file_path),
             };
             builtHydratedTab.savedSignature = computeTabEditSignature(builtHydratedTab);
@@ -1637,6 +1682,7 @@ export function App() {
             audioTracks: editableAudio,
             mixedTracks: [],
             subtitleTracks: editableSubs,
+            mosaicTracks: [],
             activePreviewMixId: null,
             outputDir: prev.outputDir || getDirName(info.file_path),
           };
@@ -1782,6 +1828,9 @@ export function App() {
     invoke<ToolStatus>('get_tool_status')
       .then(setToolStatus)
       .catch(() => {});
+    invoke<AiModelStatus>('ai_models_status')
+      .then(setAiModelStatus)
+      .catch(() => {});
 
     let unlistenState: (() => void) | undefined;
     let unlistenExport: (() => void) | undefined;
@@ -1798,6 +1847,37 @@ export function App() {
     let unlistenSaveProjectAs: (() => void) | undefined;
     let unlistenOpenProject: (() => void) | undefined;
     let unlistenWindowClose: (() => void) | undefined;
+    let unlistenAiModelProgress: (() => void) | undefined;
+    let unlistenAiTrackProgress: (() => void) | undefined;
+
+    listen<AiModelProgressEvent>('ai-model-progress', (ev) => {
+      setAiModelProgress(ev.payload);
+      if (
+        ev.payload.status === 'done' ||
+        ev.payload.status === 'error' ||
+        ev.payload.status === 'cancelled'
+      ) {
+        setIsDownloadingAiModels(false);
+        invoke<AiModelStatus>('ai_models_status')
+          .then(setAiModelStatus)
+          .catch(() => {});
+      }
+    }).then((fn) => {
+      unlistenAiModelProgress = fn;
+    });
+
+    listen<TrackProgressEvent>('ai-track-progress', (ev) => {
+      setTrackProgress(ev.payload);
+      if (
+        ev.payload.status === 'done' ||
+        ev.payload.status === 'cancelled' ||
+        ev.payload.status === 'error'
+      ) {
+        setIsTrackingMosaic(false);
+      }
+    }).then((fn) => {
+      unlistenAiTrackProgress = fn;
+    });
 
     getCurrentWindow()
       .onCloseRequested((event) => {
@@ -1972,6 +2052,8 @@ export function App() {
       unlistenSaveProjectAs?.();
       unlistenOpenProject?.();
       unlistenWindowClose?.();
+      unlistenAiModelProgress?.();
+      unlistenAiTrackProgress?.();
     };
   }, []);
 
@@ -1993,6 +2075,443 @@ export function App() {
       ),
     [activeTab.ranges, activeTab.cutMode, duration, keyframes, snapKeyframes]
   );
+
+  // Close any active frame selection overlay when switching tabs or videos
+  useEffect(() => {
+    setMosaicOverlay(null);
+    setSelectedMosaicId(null);
+  }, [activeTab.id, media?.file_path]);
+
+  // Sync active tab's dynamic mosaic tracks to native libmpv GPU OSD preview
+  useEffect(() => {
+    if (!isNativeReady) return;
+    if (!media) {
+      invoke('player_set_mosaic_tracks', { tracks: [], selectedId: null }).catch(() => {});
+      return;
+    }
+    const tracks = activeTab.mosaicTracks || [];
+    invoke('player_set_mosaic_tracks', {
+      tracks,
+      selectedId: selectedMosaicId,
+    }).catch(() => {});
+  }, [isNativeReady, media?.file_path, activeTab.id, activeTab.mosaicTracks, selectedMosaicId]);
+
+  const handleDownloadAiModels = useCallback(async () => {
+    setIsDownloadingAiModels(true);
+    setAiModelProgress(null);
+    try {
+      const status = await invoke<AiModelStatus>('ai_download_models');
+      setAiModelStatus(status);
+    } catch (err) {
+      setAiModelProgress({
+        status: 'error',
+        model: 'all',
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        message: String(err),
+      });
+    } finally {
+      setIsDownloadingAiModels(false);
+    }
+  }, []);
+
+  const handleCancelDownloadAiModels = useCallback(() => {
+    invoke('ai_cancel_model_download').catch(() => {});
+  }, []);
+
+  const handleImportLocalModel = useCallback(async (kind: 'detector' | 'tracker') => {
+    const selected = await open({
+      multiple: false,
+      title: kind === 'detector' ? t('mosaic.importDetector') : t('mosaic.importTracker'),
+      filters: [{ name: 'ONNX Model', extensions: ['onnx'] }],
+    });
+    if (typeof selected !== 'string') return;
+    try {
+      const status = await invoke<AiModelStatus>('ai_import_local_model', {
+        modelKind: kind,
+        sourcePath: selected,
+      });
+      setAiModelStatus(status);
+      setAiModelProgress(null);
+    } catch (err) {
+      setAiModelProgress({
+        status: 'error',
+        model: kind,
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        message: String(err),
+      });
+    }
+  }, [t]);
+
+  const ensureModelsForAction = useCallback(
+    async (needDetector: boolean): Promise<boolean> => {
+      const st = await invoke<AiModelStatus>('ai_models_status').catch(() => aiModelStatus);
+      if (st) setAiModelStatus(st);
+      const ready = Boolean(st?.trackerReady && (!needDetector || st?.detectorReady));
+      if (ready) return true;
+      // Auto-trigger on-demand download seamlessly on first use!
+      setIsDownloadingAiModels(true);
+      try {
+        const nextSt = await invoke<AiModelStatus>('ai_download_models');
+        setAiModelStatus(nextSt);
+        return Boolean(nextSt.trackerReady && (!needDetector || nextSt.detectorReady));
+      } catch (err) {
+        setAiModelProgress({
+          status: 'error',
+          model: 'all',
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          message: String(err),
+        });
+        return false;
+      } finally {
+        setIsDownloadingAiModels(false);
+      }
+    },
+    [aiModelStatus]
+  );
+
+  const handleStartAiDetect = useCallback(async () => {
+    if (!media || !media.video) return;
+    handleSkimEnd(false);
+    await invoke('player_set_pause', { paused: true }).catch(() => {});
+    const ok = await ensureModelsForAction(true);
+    if (!ok) return;
+
+    const anchorTime = playerState.time_pos || 0;
+    try {
+      const frame = await invoke<CapturedFrame>('ai_capture_frame', {
+        inputPath: media.file_path,
+        timeSec: anchorTime,
+        fallbackW: media.video.width,
+        fallbackH: media.video.height,
+      });
+      setMosaicOverlay({
+        mode: 'detect',
+        frame,
+        anchorTime,
+        detectedObjects: [],
+        isDetecting: true,
+        initialBox: null,
+      });
+      const objs = await invoke<DetectedObject[]>('ai_detect_objects', {
+        inputPath: media.file_path,
+        timeSec: anchorTime,
+        videoW: media.video.width,
+        videoH: media.video.height,
+        confThreshold: 0.25,
+      });
+      setMosaicOverlay((prev) =>
+        prev ? { ...prev, detectedObjects: objs, isDetecting: false } : null
+      );
+    } catch (err) {
+      setMosaicOverlay(null);
+      setAiModelProgress({
+        status: 'error',
+        model: 'detector',
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        message: String(err),
+      });
+    }
+  }, [media, playerState.time_pos, handleSkimEnd, ensureModelsForAction]);
+
+  const handleStartManualDraw = useCallback(async () => {
+    if (!media || !media.video) return;
+    handleSkimEnd(false);
+    await invoke('player_set_pause', { paused: true }).catch(() => {});
+    const anchorTime = playerState.time_pos || 0;
+    try {
+      const frame = await invoke<CapturedFrame>('ai_capture_frame', {
+        inputPath: media.file_path,
+        timeSec: anchorTime,
+        fallbackW: media.video.width,
+        fallbackH: media.video.height,
+      });
+      setMosaicOverlay({
+        mode: 'draw',
+        frame,
+        anchorTime,
+        detectedObjects: [],
+        isDetecting: false,
+        initialBox: null,
+      });
+    } catch (err) {
+      setAiModelProgress({
+        status: 'error',
+        model: 'tracker',
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        message: String(err),
+      });
+    }
+  }, [media, playerState.time_pos, handleSkimEnd]);
+
+  const handleStartMosaicTrack = useCallback(
+    async (box: NormalizedBox, pickedObj: DetectedObject | null) => {
+      if (!media || !media.video || !mosaicOverlay) return;
+      const ok = await ensureModelsForAction(false);
+      if (!ok) return;
+
+      setIsTrackingMosaic(true);
+      setTrackProgress(null);
+      try {
+        const res = await invoke<TrackResult>('ai_track_object', {
+          request: {
+            inputPath: media.file_path,
+            anchorTime: mosaicOverlay.anchorTime,
+            initialBox: box,
+            direction: trackDirection,
+            sampleFps: 15,
+            maxDurationSec: 120,
+            stopOnSceneCut,
+            scoreThreshold: 0.28,
+            totalDuration: duration,
+          },
+          videoW: media.video.width,
+          videoH: media.video.height,
+        });
+
+        const existingCount = (activeTab.mosaicTracks || []).length + 1;
+        const baseLabel = pickedObj
+          ? `${locale === 'zh' ? pickedObj.labelZh : pickedObj.label} #${existingCount}`
+          : t('mosaic.customRegion', { n: existingCount });
+
+        const newTrack: MosaicTrack = {
+          id: `mosaic_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: baseLabel,
+          classLabel: pickedObj?.label ?? 'custom',
+          enabled: true,
+          style: 'pixelate',
+          shape: pickedObj?.label === 'person' ? 'rect' : 'rect',
+          intensity: 45,
+          feather: 15,
+          padding: 8,
+          solidColor: '#000000',
+          startTime: res.startTime,
+          endTime: res.endTime,
+          keyframes: res.keyframes,
+        };
+
+        recordHistory();
+        updateActiveTab((prev) => ({
+          ...prev,
+          activePanelTab: 'mosaic',
+          mosaicTracks: [...(prev.mosaicTracks || []), newTrack],
+        }));
+        setSelectedMosaicId(newTrack.id);
+        setMosaicOverlay(null);
+      } catch (err) {
+        if (!String(err).includes('已取消')) {
+          setTrackProgress({
+            status: 'error',
+            phase: 'forward',
+            currentTime: mosaicOverlay.anchorTime,
+            framesProcessed: 0,
+            confidence: 0,
+            message: String(err),
+          });
+        }
+      } finally {
+        setIsTrackingMosaic(false);
+      }
+    },
+    [
+      media,
+      mosaicOverlay,
+      ensureModelsForAction,
+      trackDirection,
+      stopOnSceneCut,
+      duration,
+      activeTab.mosaicTracks,
+      locale,
+      t,
+      recordHistory,
+      updateActiveTab,
+    ]
+  );
+
+  const handleAdjustCurrentFrame = useCallback(
+    async (trackId: string) => {
+      if (!media || !media.video) return;
+      const track = (activeTab.mosaicTracks || []).find((m) => m.id === trackId);
+      if (!track || track.keyframes.length === 0) return;
+      handleSkimEnd(false);
+      await invoke('player_set_pause', { paused: true }).catch(() => {});
+
+      const curT = playerState.time_pos || 0;
+      const kfs = track.keyframes;
+      let sample: NormalizedBox;
+      if (curT <= kfs[0].time) {
+        sample = { x: kfs[0].x, y: kfs[0].y, w: kfs[0].w, h: kfs[0].h };
+      } else if (curT >= kfs[kfs.length - 1].time) {
+        const last = kfs[kfs.length - 1];
+        sample = { x: last.x, y: last.y, w: last.w, h: last.h };
+      } else {
+        const idx = kfs.findIndex((k) => k.time >= curT);
+        const a = kfs[Math.max(0, idx - 1)];
+        const b = kfs[Math.max(0, idx)];
+        const frac = (curT - a.time) / Math.max(1e-6, b.time - a.time);
+        sample = {
+          x: a.x + (b.x - a.x) * frac,
+          y: a.y + (b.y - a.y) * frac,
+          w: a.w + (b.w - a.w) * frac,
+          h: a.h + (b.h - a.h) * frac,
+        };
+      }
+
+      try {
+        const frame = await invoke<CapturedFrame>('ai_capture_frame', {
+          inputPath: media.file_path,
+          timeSec: curT,
+          fallbackW: media.video.width,
+          fallbackH: media.video.height,
+        });
+        setSelectedMosaicId(trackId);
+        setMosaicOverlay({
+          mode: 'adjust',
+          frame,
+          anchorTime: curT,
+          detectedObjects: [],
+          isDetecting: false,
+          initialBox: sample,
+          adjustTrackId: trackId,
+        });
+      } catch {
+        // ignore capture error
+      }
+    },
+    [media, activeTab.mosaicTracks, playerState.time_pos, handleSkimEnd]
+  );
+
+  const handleSaveMosaicAnchorOnly = useCallback(
+    (box: NormalizedBox) => {
+      if (!mosaicOverlay?.adjustTrackId) return;
+      const tid = mosaicOverlay.adjustTrackId;
+      const anchorT = mosaicOverlay.anchorTime;
+      recordHistory();
+      updateActiveTab((prev) => ({
+        ...prev,
+        mosaicTracks: (prev.mosaicTracks || []).map((m) => {
+          if (m.id !== tid) return m;
+          const filtered = m.keyframes.filter((k) => Math.abs(k.time - anchorT) > 0.03);
+          const nextKfs = [
+            ...filtered,
+            {
+              time: anchorT,
+              x: box.x,
+              y: box.y,
+              w: box.w,
+              h: box.h,
+              confidence: 1,
+              isManual: true,
+            },
+          ].sort((a, b) => a.time - b.time);
+          return {
+            ...m,
+            startTime: Math.min(m.startTime, anchorT),
+            endTime: Math.max(m.endTime, anchorT + 0.06),
+            keyframes: nextKfs,
+          };
+        }),
+      }));
+      setMosaicOverlay(null);
+    },
+    [mosaicOverlay, recordHistory, updateActiveTab]
+  );
+
+  const handleRetrackMosaicForward = useCallback(
+    async (box: NormalizedBox) => {
+      if (!media || !media.video || !mosaicOverlay?.adjustTrackId) return;
+      const ok = await ensureModelsForAction(false);
+      if (!ok) return;
+
+      const tid = mosaicOverlay.adjustTrackId;
+      const anchorT = mosaicOverlay.anchorTime;
+      setIsTrackingMosaic(true);
+      setTrackProgress(null);
+      try {
+        const res = await invoke<TrackResult>('ai_track_object', {
+          request: {
+            inputPath: media.file_path,
+            anchorTime: anchorT,
+            initialBox: box,
+            direction: 'forward',
+            sampleFps: 15,
+            maxDurationSec: 120,
+            stopOnSceneCut,
+            scoreThreshold: 0.28,
+            totalDuration: duration,
+          },
+          videoW: media.video.width,
+          videoH: media.video.height,
+        });
+
+        recordHistory();
+        updateActiveTab((prev) => ({
+          ...prev,
+          mosaicTracks: (prev.mosaicTracks || []).map((m) => {
+            if (m.id !== tid) return m;
+            const before = m.keyframes.filter((k) => k.time < anchorT - 0.02);
+            const merged = [...before, ...res.keyframes].sort((a, b) => a.time - b.time);
+            return {
+              ...m,
+              startTime: merged.length > 0 ? Math.min(m.startTime, merged[0].time) : res.startTime,
+              endTime: res.endTime,
+              keyframes: merged,
+            };
+          }),
+        }));
+        setMosaicOverlay(null);
+      } catch {
+        // cancelled or failed
+      } finally {
+        setIsTrackingMosaic(false);
+      }
+    },
+    [
+      media,
+      mosaicOverlay,
+      ensureModelsForAction,
+      stopOnSceneCut,
+      duration,
+      recordHistory,
+      updateActiveTab,
+    ]
+  );
+
+  const handleUpdateMosaicTrack = useCallback(
+    (id: string, patch: Partial<MosaicTrack>) => {
+      recordHistory(`mosaic-edit-${id}`);
+      updateActiveTab((prev) => ({
+        ...prev,
+        mosaicTracks: (prev.mosaicTracks || []).map((m) => (m.id === id ? { ...m, ...patch } : m)),
+      }));
+    },
+    [recordHistory, updateActiveTab]
+  );
+
+  const handleDeleteMosaicTrack = useCallback(
+    (id: string) => {
+      recordHistory();
+      updateActiveTab((prev) => ({
+        ...prev,
+        mosaicTracks: (prev.mosaicTracks || []).filter((m) => m.id !== id),
+      }));
+      setSelectedMosaicId((prev) => (prev === id ? null : prev));
+    },
+    [recordHistory, updateActiveTab]
+  );
+
+  const handleCancelMosaicTracking = useCallback(() => {
+    invoke('ai_cancel_tracking').catch(() => {});
+  }, []);
 
   const handlePickOutputDir = useCallback(async () => {
     const selected = await open({
@@ -3364,6 +3883,12 @@ export function App() {
         setPendingCloseAction(null);
         return;
       }
+      if (e.key === 'Escape' && mosaicOverlay) {
+        if (!isTrackingMosaic) {
+          setMosaicOverlay(null);
+        }
+        return;
+      }
       if (e.key === 'Escape' && showExportModal) {
         setShowExportModal(false);
         return;
@@ -3414,7 +3939,8 @@ export function App() {
         showUpdateModal ||
         pendingProject ||
         showExportModal ||
-        pendingCloseAction
+        pendingCloseAction ||
+        mosaicOverlay
       )
         return;
 
@@ -3637,10 +4163,13 @@ export function App() {
         })),
         smart_cut: activeTab.smartCut,
         keyframes: keyframes,
+        mosaic_tracks: activeTab.mosaicTracks || [],
         video_meta: media.video
           ? {
               codec_name: media.video.codec_name,
               fps: media.video.fps,
+              width: media.video.width,
+              height: media.video.height,
               pix_fmt: media.video.pix_fmt,
               color_space: media.video.color_space,
               color_transfer: media.video.color_transfer,
@@ -3791,11 +4320,14 @@ export function App() {
                 delay_sec: s.delay_sec || 0,
               })),
         smart_cut: false,
-        keyframes: [],
+        keyframes: keyframes,
+        mosaic_tracks: activeTab.mosaicTracks || [],
         video_meta: media.video
           ? {
               codec_name: media.video.codec_name,
               fps: media.video.fps,
+              width: media.video.width,
+              height: media.video.height,
               pix_fmt: media.video.pix_fmt,
               color_space: media.video.color_space,
               color_transfer: media.video.color_transfer,
@@ -3926,10 +4458,51 @@ export function App() {
               showUpdateModal ||
               Boolean(pendingProject) ||
               showExportModal ||
-              Boolean(pendingCloseAction)
+              Boolean(pendingCloseAction) ||
+              Boolean(mosaicOverlay)
             }
             isDraggingFile={isDraggingFile}
             errorMsg={activeTab.playerError}
+            overlayNode={
+              mosaicOverlay ? (
+                <MosaicViewportOverlay
+                  mode={mosaicOverlay.mode}
+                  frame={mosaicOverlay.frame}
+                  detectedObjects={mosaicOverlay.detectedObjects}
+                  isDetecting={mosaicOverlay.isDetecting}
+                  isTracking={isTrackingMosaic}
+                  trackingMessage={trackProgress?.message}
+                  initialBox={mosaicOverlay.initialBox}
+                  previewStyle={(() => {
+                    const tr = (activeTab.mosaicTracks || []).find(
+                      (m) => m.id === (mosaicOverlay.adjustTrackId || selectedMosaicId)
+                    );
+                    return tr
+                      ? {
+                          style: tr.style,
+                          shape: tr.shape,
+                          intensity: tr.intensity,
+                          feather: tr.feather,
+                          padding: tr.padding,
+                          solidColor: tr.solidColor,
+                        }
+                      : {
+                          style: 'pixelate',
+                          shape: 'rect',
+                          intensity: 45,
+                          feather: 15,
+                          padding: 8,
+                          solidColor: '#000000',
+                        };
+                  })()}
+                  onStartTrack={(box, obj) => void handleStartMosaicTrack(box, obj)}
+                  onSaveAnchorOnly={handleSaveMosaicAnchorOnly}
+                  onRetrackForward={(box) => void handleRetrackMosaicForward(box)}
+                  onCancelTracking={handleCancelMosaicTracking}
+                  onClose={() => setMosaicOverlay(null)}
+                />
+              ) : undefined
+            }
             onImportVideo={handleImportVideo}
             onOpenProject={() => void handleOpenProject()}
             onTogglePause={handleTogglePause}
@@ -4068,6 +4641,23 @@ export function App() {
                 </span>
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => updateActiveTab((prev) => ({ ...prev, activePanelTab: 'mosaic' }))}
+              className={`flex-1 h-8 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                effectivePanelTab === 'mosaic'
+                  ? 'bg-white/[0.1] text-white'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]'
+              }`}
+            >
+              <ScanSearch className="w-3.5 h-3.5 text-amber-400" />
+              <span>{t('panel.mosaicTab')}</span>
+              {(activeTab.mosaicTracks?.length || 0) > 0 && (
+                <span className="px-1.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-mono-num">
+                  {activeTab.mosaicTracks.length}
+                </span>
+              )}
+            </button>
           </div>
 
           <div className="flex-1 min-h-0 overflow-hidden">
@@ -4146,6 +4736,32 @@ export function App() {
                   }
                 }}
               />
+            ) : effectivePanelTab === 'mosaic' ? (
+              <MosaicPanel
+                hasMedia={Boolean(media)}
+                tracks={activeTab.mosaicTracks || []}
+                selectedTrackId={selectedMosaicId}
+                modelStatus={aiModelStatus}
+                modelProgress={aiModelProgress}
+                isDownloadingModels={isDownloadingAiModels}
+                isTracking={isTrackingMosaic}
+                trackProgress={trackProgress}
+                trackDirection={trackDirection}
+                stopOnSceneCut={stopOnSceneCut}
+                onChangeDirection={setTrackDirection}
+                onToggleSceneCut={setStopOnSceneCut}
+                onDownloadModels={() => void handleDownloadAiModels()}
+                onCancelDownloadModels={handleCancelDownloadAiModels}
+                onImportLocalModel={(kind) => void handleImportLocalModel(kind)}
+                onStartAiDetect={() => void handleStartAiDetect()}
+                onStartManualDraw={() => void handleStartManualDraw()}
+                onCancelTracking={handleCancelMosaicTracking}
+                onSelectTrack={setSelectedMosaicId}
+                onUpdateTrack={handleUpdateMosaicTrack}
+                onDeleteTrack={handleDeleteMosaicTrack}
+                onJumpToTime={(sec) => handleSeek(sec, true)}
+                onAdjustCurrentFrame={(id) => void handleAdjustCurrentFrame(id)}
+              />
             ) : (
               <SubtitlePanel
                 hasMedia={Boolean(media)}
@@ -4203,6 +4819,8 @@ export function App() {
         skimmingEnabled={skimmingEnabled}
         audioTracks={activeTab.audioTracks}
         mixedTracks={activeTab.mixedTracks}
+        mosaicTracks={activeTab.mosaicTracks || []}
+        selectedMosaicId={selectedMosaicId}
         audioWaveforms={audioWaveforms}
         mediaFilePath={media?.file_path || ''}
         supportsAudioEdit={formatCaps.supportsAudioEdit}
@@ -4224,6 +4842,14 @@ export function App() {
         onRemoveAudioTrackCut={handleRemoveAudioTrackCut}
         onPreviewAudioTrack={handleSelectPreviewAudio}
         onPreviewMixedTrack={handlePreviewMixedTrack}
+        onSelectMosaicTrack={(id, jumpToStart) => {
+          setSelectedMosaicId(id);
+          updateActiveTab((prev) => ({ ...prev, activePanelTab: 'mosaic' }));
+          if (jumpToStart) {
+            const mt = (activeTab.mosaicTracks || []).find((m) => m.id === id);
+            if (mt) handleSeek(mt.startTime, true);
+          }
+        }}
       />
 
       {/* Top-Left Floating Rounded Toast Notifications (strictly inside top 88px chrome above native video) */}
@@ -4339,6 +4965,7 @@ export function App() {
         smartCut={activeTab.smartCut}
         audioTrackCount={enabledAudioOutputCount}
         subtitleTrackCount={enabledSubtitleOutputCount}
+        mosaicTrackCount={(activeTab.mosaicTracks || []).filter((m) => m.enabled).length}
         isBusy={isBusyWorkspace}
         onClose={() => setShowExportModal(false)}
         onPickOutputDir={handlePickOutputDir}

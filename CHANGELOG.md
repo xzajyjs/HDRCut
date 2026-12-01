@@ -7,6 +7,28 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.0.0] - 2026-12-01
+
+### English
+- **HDRCut 2.0 — Dynamic Moving Object Mosaic & Auto-Tracking**:
+  - **Local Pure-Rust AI Engine (`tract-onnx`)**: Zero external C++ runtime dependencies (`onnxruntime.dll`/`dylib`), keeping installers lightweight while running **YOLO11n (~10.2 MB)** object detection (80 COCO classes: person, car, truck, etc.) and **VitTrack (~0.7 MB)** high-speed visual tracking completely offline on both macOS Apple Silicon and Windows x64.
+  - **On-Demand Model Caching + Offline Import**: Automatically downloads compact models (~11 MB total) into the local cache on first use with multi-mirror fallback (`huggingface.co` + `hf-mirror.com`) and live progress bar, plus a **Local `.onnx` Import** option for air-gapped environments.
+  - **AI Object Picking & Arbitrary Manual Box Drawing**: Click **AI Detect Objects** on any paused frame to overlay clickable bounding boxes for every detected object, or click **Draw Box** to draw/resize any custom region (face, license plate, logo, etc.) with real WYSIWYG mosaic preview.
+  - **Bidirectional & Forward Tracking Until Exit + Scene-Cut Stop**: Supports both **Bidirectional** (backward to entry + forward until exit) and **Forward-Only** tracking, automatically terminating when the target leaves the frame or a scene cut occurs. Supports per-frame manual box touch-up and **Re-track Forward** from any anchor frame.
+  - **Multi-Style Dynamic Mosaic & Live HDR Preview**: Supports **Pixelate**, **Gaussian Blur**, and **Solid Bar** styles in **Rectangle** or **Ellipse** shapes with adjustable **Strength**, **Edge Feather**, **Box Padding**, and color picker — rendered live at ~30Hz via native `libmpv` GPU OSD overlay without interrupting 4K HDR hardware decoding.
+  - **Smart Local 10-bit HDR Re-Encode Export**: In Lossless Export mode, ONLY the keyframe-aligned GOP segments containing active mosaic tracks undergo 8-bit SDR / 10-bit HDR (`yuv420p10le` PQ/HLG/BT.2020) planar YUV mosaic rendering; all remaining video segments stay strictly 100% zero re-encode `-c:v copy`. Also fully supported in Advanced Export, Multi-Track Timeline (`FX` Mosaic lane), Undo/Redo, and `.hdrcut` projects.
+
+### 中文
+- **HDRCut 2.0 首个大版本特性 — 移动物体 AI 识别与动态跟随打码**：
+  - **纯 Rust 本地 AI 推理引擎（`tract-onnx`）**：零外部 C++ 运行库依赖，安装包继续保持轻量；集成 **YOLO11n（~10.2 MB）** 80 类物体识别与 **VitTrack（~0.7 MB）** 极速视觉单目标追踪，全程本地离线运行，macOS Apple Silicon 与 Windows x64 行为完全一致。
+  - **按需自动下载缓存 + 离线导入**：首次点击使用时自动按需下载轻量模型（共约 11 MB）并永久缓存，内置多镜像自动回退（`huggingface.co` + `hf-mirror.com`）与实时进度条，同时支持「本地导入 `.onnx`」。
+  - **AI 点选物体 + 任意区域手动框选**：在任意帧点击 **「AI 识别物体」** 即可在画面中标出人物、车辆等所有候选物体直接点选；也可点击 **「手动框选」** 任意拉框遮挡人脸、车牌、Logo 等局部区域，支持 8 方向手柄微调与所见即所得实时预览。
+  - **双向 / 向后动态追踪直至离画 + 镜头切换自动停止**：支持 **「双向追踪（向前追溯入画 + 向后追至离画）」** 与 **「仅向后追踪」**，当物体完全移出画面或发生镜头切换时自动终止追踪；支持在任意帧点击 **「微调当前帧」** 修正单帧位置或 **「从此帧向后重追」**。
+  - **多样式动态打码 + 原生 HDR 实时跟随预览**：支持 **像素马赛克 / 高斯模糊 / 纯色遮挡**，提供 **矩形 / 椭圆** 遮罩与 **强度、边缘羽化、边距扩展、自定义颜色** 调节；播放时通过 `libmpv` 原生 GPU OSD 层实时动态跟随预览，不破坏 4K 10-bit HDR 硬解流畅度。
+  - **智能局部 10-bit HDR 保真重编码导出**：无损导出模式下，仅对包含打码的关键帧 GOP 时间段执行 8-bit SDR / 10-bit HDR（`yuv420p10le` 完整保留 PQ/HLG/BT.2020 元数据）局部打码重编码，其余未打码部分保持 100% 零重编码极速拼接；同时完整适配进阶导出、底部多轨时间轴 **打码轨 (`FX`)**、撤销/重做与 `.hdrcut` 项目保存。
+
+---
+
 ## [1.8.3] - 2026-12-01
 
 ### English

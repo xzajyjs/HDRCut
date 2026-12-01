@@ -448,6 +448,8 @@ pub struct MpvPlayer {
     main_muted: Arc<AtomicBool>,
     last_state: Arc<Mutex<PlayerStateEvent>>,
     file_loaded_seq: Arc<AtomicU64>,
+    mosaic_tracks: Arc<Mutex<Vec<crate::mosaic::MosaicTrack>>>,
+    selected_mosaic_id: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for MpvPlayer {
@@ -475,6 +477,8 @@ impl MpvPlayer {
                 hdr_passthrough: true,
             })),
             file_loaded_seq: Arc::new(AtomicU64::new(0)),
+            mosaic_tracks: Arc::new(Mutex::new(Vec::new())),
+            selected_mosaic_id: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -547,6 +551,8 @@ impl MpvPlayer {
             self.audio_spec.clone(),
             self.aux_audios.clone(),
             self.main_muted.clone(),
+            self.mosaic_tracks.clone(),
+            self.selected_mosaic_id.clone(),
         );
 
         let mut guard = self.core.lock();
@@ -563,6 +569,22 @@ impl MpvPlayer {
         });
 
         Ok(loaded_path)
+    }
+
+    pub fn set_mosaic_tracks(
+        &self,
+        tracks: Vec<crate::mosaic::MosaicTrack>,
+        selected_id: Option<String>,
+    ) {
+        *self.mosaic_tracks.lock() = tracks.clone();
+        *self.selected_mosaic_id.lock() = selected_id.clone();
+
+        let cur_t = self.last_state.lock().time_pos;
+        let guard = self.core.lock();
+        if let Some(c) = guard.as_ref() {
+            let mut dummy = String::new();
+            update_mosaic_osd_overlay(&c.lib, c.handle, &tracks, selected_id.as_deref(), cur_t, &mut dummy);
+        }
     }
 
     pub fn set_bounds(
@@ -1251,6 +1273,168 @@ fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle, String> {
     Ok(handle)
 }
 
+fn ass_ellipse_path(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
+    let cx = (x1 + x2) * 0.5;
+    let cy = (y1 + y2) * 0.5;
+    let rx = (x2 - x1) * 0.5;
+    let ry = (y2 - y1) * 0.5;
+    let kx = rx * 0.552_284_75;
+    let ky = ry * 0.552_284_75;
+    format!(
+        "m {:.0} {:.0} b {:.0} {:.0} {:.0} {:.0} {:.0} {:.0} b {:.0} {:.0} {:.0} {:.0} {:.0} {:.0} b {:.0} {:.0} {:.0} {:.0} {:.0} {:.0} b {:.0} {:.0} {:.0} {:.0} {:.0} {:.0}",
+        cx, y1,
+        cx + kx, y1, x2, cy - ky, x2, cy,
+        x2, cy + ky, cx + kx, y2, cx, y2,
+        cx - kx, y2, x1, cy + ky, x1, cy,
+        x1, cy - ky, cx - kx, y1, cx, y1
+    )
+}
+
+fn ass_rect_path(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
+    format!(
+        "m {:.0} {:.0} l {:.0} {:.0} {:.0} {:.0} {:.0} {:.0}",
+        x1, y1, x2, y1, x2, y2, x1, y2
+    )
+}
+
+/// Render live moving mosaic preview directly onto mpv's GPU OSD layer without breaking
+/// hardware decoding or 10-bit HDR passthrough!
+fn update_mosaic_osd_overlay(
+    lib: &LibMpv,
+    handle: MpvHandle,
+    tracks: &[crate::mosaic::MosaicTrack],
+    selected_id: Option<&str>,
+    cur_t: f64,
+    last_payload: &mut String,
+) {
+    let active_boxes: Vec<(&crate::mosaic::MosaicTrack, crate::mosaic::NormalizedBox)> = tracks
+        .iter()
+        .filter_map(|t| t.sample_box(cur_t).map(|b| (t, b)))
+        .collect();
+
+    if active_boxes.is_empty() {
+        if !last_payload.is_empty() {
+            let _ = lib.run_command(handle, &["osd-overlay", "42", "none", ""]);
+            last_payload.clear();
+        }
+        return;
+    }
+
+    let osd_w = lib.get_prop_i64(handle, "osd-width").unwrap_or(1280).max(320) as f64;
+    let osd_h = lib.get_prop_i64(handle, "osd-height").unwrap_or(720).max(180) as f64;
+    let vid_w = lib.get_prop_f64(handle, "video-params/dw").unwrap_or(osd_w).max(1.0);
+    let vid_h = lib.get_prop_f64(handle, "video-params/dh").unwrap_or(osd_h).max(1.0);
+
+    // Map normalized [0..1] video coordinates onto exact letterboxed video rect inside OSD viewport
+    let scale = (osd_w / vid_w).min(osd_h / vid_h);
+    let draw_w = vid_w * scale;
+    let draw_h = vid_h * scale;
+    let off_x = (osd_w - draw_w) * 0.5;
+    let off_y = (osd_h - draw_h) * 0.5;
+
+    let mut lines: Vec<String> = Vec::new();
+    for (track, b) in active_boxes {
+        let x1 = off_x + b.x * draw_w;
+        let y1 = off_y + b.y * draw_h;
+        let x2 = off_x + (b.x + b.w) * draw_w;
+        let y2 = off_y + (b.y + b.h) * draw_h;
+        let bw = (x2 - x1).max(4.0);
+        let bh = (y2 - y1).max(4.0);
+        let is_ellipse = track.shape == "ellipse";
+        let blur_px = ((track.feather / 100.0) * bw.min(bh) * 0.14).round() as i32;
+        let shape_draw = if is_ellipse {
+            ass_ellipse_path(x1, y1, x2, y2)
+        } else {
+            ass_rect_path(x1, y1, x2, y2)
+        };
+
+        match track.style.as_str() {
+            "solid" => {
+                let (r, g, bl) = track.parse_solid_rgb();
+                let bgr = format!("{bl:02X}{g:02X}{r:02X}");
+                lines.push(format!(
+                    "{{\\an7\\pos(0,0)\\bord0\\shad0\\blur{blur_px}\\1c&H{bgr}&\\1a&H00&\\p1}}{shape_draw}"
+                ));
+            }
+            "blur" => {
+                let extra_blur = (blur_px + ((track.intensity / 100.0) * 14.0).round() as i32).max(4);
+                lines.push(format!(
+                    "{{\\an7\\pos(0,0)\\bord0\\shad0\\blur{extra_blur}\\1c&H322C28&\\1a&H18&\\p1}}{shape_draw}"
+                ));
+            }
+            _ => {
+                // "pixelate": solid opaque backing + crisp checkerboard mosaic grid preview
+                lines.push(format!(
+                    "{{\\an7\\pos(0,0)\\bord0\\shad0\\blur{blur_px}\\1c&H201D1A&\\1a&H14&\\p1}}{shape_draw}"
+                ));
+                let cell = (bw.min(bh) * (0.08 + (track.intensity / 100.0) * 0.14)).clamp(10.0, 44.0);
+                let cols = ((bw / cell).ceil() as usize).clamp(2, 12);
+                let rows = ((bh / cell).ceil() as usize).clamp(2, 12);
+                let cw = bw / cols as f64;
+                let ch = bh / rows as f64;
+                let cx = (x1 + x2) * 0.5;
+                let cy = (y1 + y2) * 0.5;
+                let rx = (bw * 0.5).max(1.0);
+                let ry = (bh * 0.5).max(1.0);
+                let mut light_cells = String::new();
+                let mut mid_cells = String::new();
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let px1 = x1 + c as f64 * cw;
+                        let py1 = y1 + r as f64 * ch;
+                        let px2 = (px1 + cw).min(x2);
+                        let py2 = (py1 + ch).min(y2);
+                        if is_ellipse {
+                            let dx = ((px1 + px2) * 0.5 - cx) / rx;
+                            let dy = ((py1 + py2) * 0.5 - cy) / ry;
+                            if dx * dx + dy * dy > 0.96 {
+                                continue;
+                            }
+                        }
+                        let rect = format!(
+                            "m {:.0} {:.0} l {:.0} {:.0} {:.0} {:.0} {:.0} {:.0} ",
+                            px1, py1, px2, py1, px2, py2, px1, py2
+                        );
+                        if (r + c) % 2 == 0 {
+                            light_cells.push_str(&rect);
+                        } else if (r * 3 + c) % 3 == 0 {
+                            mid_cells.push_str(&rect);
+                        }
+                    }
+                }
+                if !light_cells.is_empty() {
+                    lines.push(format!(
+                        "{{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H524A44&\\1a&H28&\\p1}}{light_cells}"
+                    ));
+                }
+                if !mid_cells.is_empty() {
+                    lines.push(format!(
+                        "{{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H38332E&\\1a&H22&\\p1}}{mid_cells}"
+                    ));
+                }
+            }
+        }
+
+        // Subtle cyan outline around the currently selected mosaic track
+        if selected_id == Some(track.id.as_str()) {
+            lines.push(format!(
+                "{{\\an7\\pos(0,0)\\1a&HFF&\\3c&HEED322&\\3a&H25&\\bord2\\shad0\\p1}}{shape_draw}"
+            ));
+        }
+    }
+
+    let payload = lines.join("\n");
+    if payload != *last_payload {
+        let rx_s = (osd_w.round() as i64).to_string();
+        let ry_s = (osd_h.round() as i64).to_string();
+        let _ = lib.run_command(
+            handle,
+            &["osd-overlay", "42", "ass-events", &payload, &rx_s, &ry_s],
+        );
+        *last_payload = payload;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_event_loop(
     app: AppHandle,
@@ -1262,10 +1446,13 @@ fn spawn_event_loop(
     audio_spec: Arc<Mutex<AudioPlaybackSpec>>,
     aux_audios: Arc<Mutex<Vec<AuxAudioCore>>>,
     main_muted: Arc<AtomicBool>,
+    mosaic_tracks: Arc<Mutex<Vec<crate::mosaic::MosaicTrack>>>,
+    selected_mosaic_id: Arc<Mutex<Option<String>>>,
 ) {
     std::thread::spawn(move || {
         let handle = handle_addr as MpvHandle;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut last_osd_payload = String::new();
         let mut dirty = false;
 
         while !shutdown.load(Ordering::Relaxed) {
@@ -1377,6 +1564,20 @@ fn spawn_event_loop(
                                     if main_muted.swap(want_muted, Ordering::SeqCst) != want_muted {
                                         let _ = lib.set_prop_flag(handle, "mute", want_muted);
                                     }
+                                }
+
+                                // Real-time dynamic mosaic OSD preview (~30Hz!)
+                                let m_tracks = mosaic_tracks.lock().clone();
+                                if !m_tracks.is_empty() || !last_osd_payload.is_empty() {
+                                    let sel = selected_mosaic_id.lock().clone();
+                                    update_mosaic_osd_overlay(
+                                        &lib,
+                                        handle,
+                                        &m_tracks,
+                                        sel.as_deref(),
+                                        cur_t,
+                                        &mut last_osd_payload,
+                                    );
                                 }
                             }
 

@@ -1,6 +1,6 @@
 [package]
 name = "hdrcut"
-version = "1.8.3"
+version = "2.0.0"
 description = "Lightweight, ultra-smooth, blazing-fast cross-platform lossless SDR & HDR video cutter, audio mixer, and subtitle workstation"
 authors = ["HDRCut"]
 edition = "2021"
@@ -24,6 +24,9 @@ tokio = { version = "1", features = ["process", "io-util", "sync", "time", "rt-m
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
 raw-window-handle = "0.6"
+tract-onnx = "0.23"
+rayon = "1"
+base64 = "0.22"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

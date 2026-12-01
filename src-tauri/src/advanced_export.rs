@@ -455,11 +455,30 @@ pub async fn run_advanced_export(
     let encoder = select_video_encoder(cfg, is_two_pass);
     let out_pix_fmt = target_pix_fmt(cfg, encoder, source_is_hdr);
 
-    // Build primary input args (supporting full file, single cut range, or multi-segment ffconcat)
+    // Build primary input args (supporting dynamic mosaic pre-render, full file, single cut range, or multi-segment ffconcat)
     let mut primary_input_args: Vec<String> = Vec::new();
     let mut single_seg_dur: Option<f64> = None;
 
-    if req.is_full_file {
+    if crate::exporter::has_active_mosaics(req) {
+        let concat_path = crate::exporter::build_mosaic_concat_manifest(
+            app,
+            ffmpeg,
+            req,
+            expected_duration,
+            active_pid,
+            cancelled,
+            temp_files,
+        )
+        .await?;
+        primary_input_args.push("-f".into());
+        primary_input_args.push("concat".into());
+        primary_input_args.push("-safe".into());
+        primary_input_args.push("0".into());
+        primary_input_args.push("-auto_convert".into());
+        primary_input_args.push("1".into());
+        primary_input_args.push("-i".into());
+        primary_input_args.push(concat_path.to_string_lossy().to_string());
+    } else if req.is_full_file {
         primary_input_args.push("-i".into());
         primary_input_args.push(req.input_path.clone());
     } else if req.kept_segments.len() == 1 {

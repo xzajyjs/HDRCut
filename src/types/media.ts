@@ -195,13 +195,103 @@ export interface EditableSubtitleTrack {
   delay_sec: number;
 }
 
+export type MosaicStyle = 'pixelate' | 'blur' | 'solid';
+export type MosaicShape = 'rect' | 'ellipse';
+
+export interface NormalizedBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface MosaicKeyframe {
+  time: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  confidence: number;
+  isManual?: boolean;
+}
+
+export interface MosaicTrack {
+  id: string;
+  name: string;
+  classLabel?: string | null;
+  enabled: boolean;
+  style: MosaicStyle;
+  shape: MosaicShape;
+  intensity: number;
+  feather: number;
+  padding: number;
+  solidColor: string;
+  startTime: number;
+  endTime: number;
+  keyframes: MosaicKeyframe[];
+}
+
+export interface DetectedObject {
+  id: number;
+  classId: number;
+  label: string;
+  labelZh: string;
+  confidence: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface CapturedFrame {
+  imageDataUrl: string;
+  width: number;
+  height: number;
+}
+
+export interface AiModelStatus {
+  detectorReady: boolean;
+  trackerReady: boolean;
+  detectorSizeBytes: number;
+  trackerSizeBytes: number;
+  modelsDir: string;
+}
+
+export interface AiModelProgressEvent {
+  status: 'downloading' | 'verifying' | 'done' | 'error' | 'cancelled';
+  model: 'detector' | 'tracker' | 'all';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+}
+
+export interface TrackProgressEvent {
+  status: 'running' | 'done' | 'cancelled' | 'error';
+  phase: 'forward' | 'backward';
+  currentTime: number;
+  framesProcessed: number;
+  confidence: number;
+  message: string;
+}
+
+export interface TrackResult {
+  keyframes: MosaicKeyframe[];
+  startTime: number;
+  endTime: number;
+  stopReasonForward: string;
+  stopReasonBackward?: string | null;
+  framesProcessed: number;
+  elapsedMs: number;
+}
+
 export interface TabSession {
   id: string;
   media: MediaInfo | null;
   isAnalyzing: boolean;
   playerError: string | null;
   playerState: PlayerStateEvent;
-  activePanelTab: 'cut' | 'audio' | 'subtitle';
+  activePanelTab: 'cut' | 'audio' | 'subtitle' | 'mosaic';
   cutMode: CutMode;
   ranges: CutRange[];
   draftIn: number | null;
@@ -210,6 +300,7 @@ export interface TabSession {
   audioTracks: EditableAudioTrack[];
   mixedTracks: MixedAudioTrackConfig[];
   subtitleTracks: EditableSubtitleTrack[];
+  mosaicTracks: MosaicTrack[];
   activePreviewMixId?: string | null;
   /** Deterministic edit-state fingerprint captured on load/save to detect unsaved changes */
   savedSignature?: string;
@@ -290,7 +381,7 @@ export interface SavedProjectTab {
   hdr_passthrough: boolean;
   active_audio_aid: number;
   active_subtitle_sid: number;
-  active_panel_tab: 'cut' | 'audio' | 'subtitle';
+  active_panel_tab: 'cut' | 'audio' | 'subtitle' | 'mosaic';
   cut_mode: CutMode;
   ranges: CutRange[];
   draft_in: number | null;
@@ -299,6 +390,7 @@ export interface SavedProjectTab {
   audio_tracks: SavedProjectAudioTrack[];
   mixed_tracks: MixedAudioTrackConfig[];
   subtitle_tracks: SavedProjectSubtitleTrack[];
+  mosaic_tracks?: MosaicTrack[];
   output_dir: string;
   export_format: 'mkv' | 'mp4';
 }

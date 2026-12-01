@@ -42,6 +42,7 @@ interface ExportModalProps {
   smartCut: boolean;
   audioTrackCount: number;
   subtitleTrackCount: number;
+  mosaicTrackCount?: number;
   isBusy: boolean;
   onClose: () => void;
   onPickOutputDir: () => void;
@@ -165,6 +166,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   smartCut,
   audioTrackCount,
   subtitleTrackCount,
+  mosaicTrackCount = 0,
   isBusy,
   onClose,
   onPickOutputDir,
@@ -676,6 +678,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     <span className="text-zinc-500">{t('exp.summaryStrategy')}：</span>
                     <span className="text-cyan-300 font-medium">{cutStrategyLabel}</span>
                   </div>
+                  {mosaicTrackCount > 0 && (
+                    <div className="sm:col-span-2 text-[11px] text-amber-200 bg-amber-500/10 border border-amber-400/30 rounded-lg px-2.5 py-1.5">
+                      {t('mosaic.exportLocalReencodeNote', { n: mosaicTrackCount })}
+                    </div>
+                  )}
                   <div>
                     <span className="text-zinc-500">{t('exp.summaryVideo')}：</span>
                     <span className="font-mono-num text-white">{videoCodecSummary}</span>

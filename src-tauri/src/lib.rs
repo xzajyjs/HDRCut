@@ -1,8 +1,12 @@
 mod advanced_export;
+mod ai_models;
+mod ai_tracker;
 mod bins;
 mod exporter;
 mod keyframe_index;
 mod media_probe;
+mod mosaic;
+mod mosaic_render;
 mod mpv_ffi;
 #[cfg(target_os = "macos")]
 mod mpv_mac_gl;
@@ -12,6 +16,8 @@ mod mpv_view;
 mod project;
 mod updater;
 
+use ai_models::{AiModelDownloader, AiModelStatus};
+use ai_tracker::AiTrackerState;
 use bins::{check_tool_status, ToolStatus};
 use exporter::{
     extract_audio_tracks, extract_subtitle_tracks, ExportManager, ExportRequest, ExtractAudioItem,
@@ -21,6 +27,7 @@ use media_probe::{
     extract_audio_waveform as probe_audio_waveform, probe_external_audio, probe_external_subtitle,
     probe_keyframes_near, probe_media, ExternalAudioInfo, ExternalSubtitleInfo, MediaInfo,
 };
+use mosaic::{CapturedFrame, DetectedObject, MosaicTrack, TrackRequest, TrackResult};
 use mpv_player::{AudioPlaybackSpec, MpvPlayer, PreviewMixSource};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -33,6 +40,8 @@ pub struct AppState {
     pub player: Arc<MpvPlayer>,
     pub exporter: Arc<ExportManager>,
     pub updater: Arc<UpdaterState>,
+    pub ai_models: Arc<AiModelDownloader>,
+    pub ai_tracker: Arc<AiTrackerState>,
 }
 
 #[tauri::command]
@@ -377,12 +386,115 @@ fn show_project_menu(
     Ok(())
 }
 
+#[tauri::command]
+async fn player_set_mosaic_tracks(
+    state: State<'_, AppState>,
+    tracks: Vec<MosaicTrack>,
+    selected_id: Option<String>,
+) -> Result<(), String> {
+    state.player.set_mosaic_tracks(tracks, selected_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn ai_models_status(app: AppHandle) -> Result<AiModelStatus, String> {
+    AiModelDownloader::get_status(&app)
+}
+
+#[tauri::command]
+async fn ai_download_models(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AiModelStatus, String> {
+    state.ai_models.download_missing(&app).await
+}
+
+#[tauri::command]
+fn ai_cancel_model_download(state: State<'_, AppState>) {
+    state.ai_models.cancel();
+}
+
+#[tauri::command]
+async fn ai_import_local_model(
+    app: AppHandle,
+    model_kind: String,
+    source_path: String,
+) -> Result<AiModelStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        AiModelDownloader::import_local_model(&app, &model_kind, &source_path)
+    })
+    .await
+    .map_err(|e| format!("导入模型线程异常: {e}"))?
+}
+
+#[tauri::command]
+async fn ai_capture_frame(
+    input_path: String,
+    time_sec: f64,
+    fallback_w: Option<u32>,
+    fallback_h: Option<u32>,
+) -> Result<CapturedFrame, String> {
+    ai_tracker::capture_frame(
+        &input_path,
+        time_sec,
+        fallback_w.unwrap_or(1280),
+        fallback_h.unwrap_or(720),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn ai_detect_objects(
+    app: AppHandle,
+    input_path: String,
+    time_sec: f64,
+    video_w: u32,
+    video_h: u32,
+    conf_threshold: Option<f64>,
+) -> Result<Vec<DetectedObject>, String> {
+    let model_path = AiModelDownloader::detector_path(&app)?;
+    if !model_path.is_file() {
+        return Err("尚未下载 AI 物体识别模型（YOLO11n），请先点击下载或导入本地模型".to_string());
+    }
+    ai_tracker::detect_objects_at_time(
+        &model_path,
+        &input_path,
+        time_sec,
+        video_w,
+        video_h,
+        conf_threshold.unwrap_or(0.25),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn ai_track_object(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: TrackRequest,
+    video_w: u32,
+    video_h: u32,
+) -> Result<TrackResult, String> {
+    let model_path = AiModelDownloader::tracker_path(&app)?;
+    if !model_path.is_file() {
+        return Err("尚未下载 AI 目标追踪模型（VitTrack），请先点击下载或导入本地模型".to_string());
+    }
+    ai_tracker::track_object(&app, &state.ai_tracker, &model_path, request, video_w, video_h).await
+}
+
+#[tauri::command]
+fn ai_cancel_tracking(state: State<'_, AppState>) {
+    state.ai_tracker.cancel();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_state = AppState {
         player: Arc::new(MpvPlayer::new()),
         exporter: Arc::new(ExportManager::new()),
         updater: Arc::new(UpdaterState::new()),
+        ai_models: Arc::new(AiModelDownloader::new()),
+        ai_tracker: Arc::new(AiTrackerState::new()),
     };
 
     let player_for_close = app_state.player.clone();
@@ -434,6 +546,15 @@ pub fn run() {
             check_files_exist,
             find_file_in_dir,
             show_project_menu,
+            player_set_mosaic_tracks,
+            ai_models_status,
+            ai_download_models,
+            ai_cancel_model_download,
+            ai_import_local_model,
+            ai_capture_frame,
+            ai_detect_objects,
+            ai_track_object,
+            ai_cancel_tracking,
         ])
         .setup(|app| {
             // Build native menu so Cmd+W closes the active tab (not the entire window!),

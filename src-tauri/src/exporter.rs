@@ -84,6 +84,10 @@ pub struct ExportMixedAudioTrack {
 pub struct SmartCutVideoMeta {
     pub codec_name: String,
     pub fps: f64,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
     pub pix_fmt: Option<String>,
     pub color_space: Option<String>,
     pub color_transfer: Option<String>,
@@ -181,6 +185,9 @@ pub struct ExportRequest {
     /// Optional Advanced Export transcoding config; when `None`, uses strictly lossless stream-copy / Smart Cut.
     #[serde(default)]
     pub advanced: Option<crate::advanced_export::AdvancedExportConfig>,
+    /// Dynamic moving-object mosaic tracks (HDRCut 2.0)
+    #[serde(default)]
+    pub mosaic_tracks: Vec<crate::mosaic::MosaicTrack>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -202,11 +209,12 @@ pub struct ExportProgressEvent {
 enum SmartPiece {
     /// Direct `-c:v copy` reference into the original 100GB source file (ZERO temp copy!)
     CopySource { start: f64, end: f64 },
-    /// Tiny boundary GOP slice (~1-10s) to re-encode with matching codec/HDR/timescale
+    /// Boundary GOP slice or local mosaic GOP slice to re-encode with matching codec/HDR/timescale
     ReencodeClip {
         seek_base: f64,
         start: f64,
         duration: f64,
+        has_mosaic: bool,
     },
 }
 
@@ -309,14 +317,16 @@ impl ExportManager {
         temp_files: &mut Vec<PathBuf>,
     ) -> Result<String, String> {
         let total_started = std::time::Instant::now();
-        // Determine whether Smart Cut can and should be used
+        // Determine whether Smart Cut or Smart Local Mosaic Re-encode should be used
         let can_smart_encode = req
             .video_meta
             .as_ref()
             .and_then(|m| resolve_smart_encoder(&m.codec_name))
             .is_some();
 
-        let use_smart_cut = req.smart_cut && !req.is_full_file && can_smart_encode;
+        let has_mosaics = has_active_mosaics(req);
+        let use_smart_cut =
+            (req.smart_cut && !req.is_full_file && can_smart_encode) || has_mosaics;
 
         let mut args: Vec<String> = vec![
             "-y".into(),
@@ -332,15 +342,24 @@ impl ExportManager {
         // Reusable input flags for duplicating input 0 with `-itsoffset` when an internal subtitle has a delay offset
         let mut primary_input_args: Vec<String> = Vec::new();
 
-        if req.is_full_file {
+        if req.is_full_file && !has_mosaics {
             primary_input_args.push("-i".into());
             primary_input_args.push(req.input_path.clone());
             args.extend(primary_input_args.clone());
         } else if use_smart_cut {
-            // Collect keyframes (use fast index if provided, or probe locally near cut boundaries)
+            let effective_segments: Vec<ExportSegment> = if req.is_full_file {
+                vec![ExportSegment {
+                    start: 0.0,
+                    end: req.total_source_duration,
+                }]
+            } else {
+                req.kept_segments.clone()
+            };
+
+            // Collect keyframes (use fast index if provided, or probe locally near cut & mosaic boundaries)
             let mut keyframes = req.keyframes.clone();
             if keyframes.is_empty() {
-                for seg in &req.kept_segments {
+                for seg in &effective_segments {
                     if let Ok(k1) = probe_keyframes_near(&req.input_path, seg.start, 20.0).await {
                         keyframes.extend(k1);
                     }
@@ -348,17 +367,56 @@ impl ExportManager {
                         keyframes.extend(k2);
                     }
                 }
+                for mt in req
+                    .mosaic_tracks
+                    .iter()
+                    .filter(|t| t.enabled && !t.keyframes.is_empty())
+                {
+                    if let Ok(k1) = probe_keyframes_near(&req.input_path, mt.start_time, 20.0).await
+                    {
+                        keyframes.extend(k1);
+                    }
+                    if let Ok(k2) = probe_keyframes_near(&req.input_path, mt.end_time, 20.0).await {
+                        keyframes.extend(k2);
+                    }
+                }
                 keyframes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 keyframes.dedup_by(|a, b| (*a - *b).abs() < 0.001);
             }
 
-            let video_meta = req.video_meta.as_ref().unwrap();
-            let pieces = build_smart_cut_plan(
-                &req.kept_segments,
+            let fallback_meta = SmartCutVideoMeta {
+                codec_name: "hevc".into(),
+                fps: 30.0,
+                width: 0,
+                height: 0,
+                pix_fmt: None,
+                color_space: None,
+                color_transfer: None,
+                color_primaries: None,
+                color_range: None,
+                time_base_den: 0,
+                master_display: None,
+                max_cll: None,
+                format_name: "matroska".into(),
+            };
+            let video_meta = req.video_meta.as_ref().unwrap_or(&fallback_meta);
+            let base_pieces = build_smart_cut_plan(
+                &effective_segments,
                 &keyframes,
                 req.total_source_duration,
                 video_meta.fps,
             );
+            let pieces = if has_mosaics {
+                split_smart_plan_for_mosaics(
+                    base_pieces,
+                    &req.mosaic_tracks,
+                    &keyframes,
+                    req.total_source_duration,
+                    video_meta.fps,
+                )
+            } else {
+                base_pieces
+            };
 
             let reencode_total = pieces
                 .iter()
@@ -396,10 +454,11 @@ impl ExportManager {
                         seek_base,
                         start,
                         duration,
+                        has_mosaic,
                     } => {
                         reencode_done += 1;
                         let pct = if reencode_total > 0 {
-                            ((reencode_done - 1) as f64 / reencode_total as f64) * 22.0
+                            ((reencode_done - 1) as f64 / reencode_total as f64) * 26.0
                         } else {
                             5.0
                         };
@@ -410,11 +469,21 @@ impl ExportManager {
                                 percent: pct,
                                 out_time_sec: 0.0,
                                 expected_duration_sec: expected_duration,
-                                speed: format!("切点 {reencode_done}/{reencode_total}"),
+                                speed: if has_mosaic {
+                                    format!("打码段 {reencode_done}/{reencode_total}")
+                                } else {
+                                    format!("切点 {reencode_done}/{reencode_total}")
+                                },
                                 written_bytes: 0,
-                                message: format!(
-                                    "帧精确剪辑：精确编码切点 GOP ({reencode_done}/{reencode_total})，其余片段保持零重编码..."
-                                ),
+                                message: if has_mosaic {
+                                    format!(
+                                        "智能局部打码重编码 ({reencode_done}/{reencode_total})，未打码部分保持 100% 零重编码..."
+                                    )
+                                } else {
+                                    format!(
+                                        "帧精确剪辑：精确编码切点 GOP ({reencode_done}/{reencode_total})，其余片段保持零重编码..."
+                                    )
+                                },
                                 output_path: req.output_path.clone(),
                                 eta_sec: None,
                                 write_bytes_per_sec: None,
@@ -429,17 +498,33 @@ impl ExportManager {
                         ));
                         temp_files.push(clip_path.clone());
 
-                        self.encode_smart_boundary_clip(
-                            ffmpeg,
-                            req,
-                            video_meta,
-                            seek_base,
-                            start,
-                            duration,
-                            temp_fmt,
-                            &clip_path,
-                        )
-                        .await?;
+                        if has_mosaic {
+                            crate::mosaic_render::encode_mosaic_clip(
+                                ffmpeg,
+                                req,
+                                video_meta,
+                                seek_base,
+                                start,
+                                duration,
+                                temp_fmt,
+                                &clip_path,
+                                &self.active_pid,
+                                &self.cancelled,
+                            )
+                            .await?;
+                        } else {
+                            self.encode_smart_boundary_clip(
+                                ffmpeg,
+                                req,
+                                video_meta,
+                                seek_base,
+                                start,
+                                duration,
+                                temp_fmt,
+                                &clip_path,
+                            )
+                            .await?;
+                        }
 
                         if *self.cancelled.lock() {
                             return self.emit_cancelled(app, req, expected_duration);
@@ -453,7 +538,7 @@ impl ExportManager {
             }
 
             if reencode_total > 0 {
-                progress_base_pct = 24.0;
+                progress_base_pct = if has_mosaics { 28.0 } else { 24.0 };
             }
 
             let concat_path = std::env::temp_dir()
@@ -1641,7 +1726,7 @@ impl ExportManager {
     }
 }
 
-fn resolve_smart_encoder(codec_name: &str) -> Option<&'static str> {
+pub(crate) fn resolve_smart_encoder(codec_name: &str) -> Option<&'static str> {
     match codec_name.to_lowercase().as_str() {
         "hevc" | "h265" => Some("libx265"),
         "h264" | "avc" | "avc1" => Some("libx264"),
@@ -1650,6 +1735,299 @@ fn resolve_smart_encoder(codec_name: &str) -> Option<&'static str> {
         "prores" => Some("prores_ks"),
         _ => None,
     }
+}
+
+pub(crate) fn has_active_mosaics(req: &ExportRequest) -> bool {
+    let active: Vec<&crate::mosaic::MosaicTrack> = req
+        .mosaic_tracks
+        .iter()
+        .filter(|t| t.enabled && !t.keyframes.is_empty() && t.end_time > t.start_time + 0.01)
+        .collect();
+    if active.is_empty() {
+        return false;
+    }
+    if req.is_full_file {
+        return true;
+    }
+    req.kept_segments.iter().any(|seg| {
+        active
+            .iter()
+            .any(|t| t.end_time > seg.start + 0.01 && t.start_time < seg.end - 0.01)
+    })
+}
+
+/// Split Smart Cut plan pieces so ONLY keyframe-aligned GOP windows overlapping active mosaic
+/// tracks are marked for local mosaic re-encoding while all non-mosaicked sections remain `-c:v copy`.
+fn split_smart_plan_for_mosaics(
+    base_plan: Vec<SmartPiece>,
+    mosaic_tracks: &[crate::mosaic::MosaicTrack],
+    keyframes: &[f64],
+    total_duration: f64,
+    fps: f64,
+) -> Vec<SmartPiece> {
+    let raw_windows: Vec<(f64, f64)> = mosaic_tracks
+        .iter()
+        .filter(|t| t.enabled && !t.keyframes.is_empty() && t.end_time > t.start_time + 0.01)
+        .map(|t| (t.start_time.max(0.0), t.end_time.min(total_duration)))
+        .collect();
+    let merged = crate::mosaic::merge_time_windows(raw_windows, 0.4);
+    if merged.is_empty() {
+        return base_plan;
+    }
+
+    let half_frame = if fps > 1.0 { 0.5 / fps } else { 0.015 };
+    let mut out = Vec::new();
+
+    for piece in base_plan {
+        match piece {
+            SmartPiece::ReencodeClip {
+                seek_base,
+                start,
+                duration,
+                ..
+            } => {
+                let end = start + duration;
+                let overlaps = merged
+                    .iter()
+                    .any(|&(ms, me)| me > start + 0.01 && ms < end - 0.01);
+                out.push(SmartPiece::ReencodeClip {
+                    seek_base,
+                    start,
+                    duration,
+                    has_mosaic: overlaps,
+                });
+            }
+            SmartPiece::CopySource { start, end } => {
+                // Find all mosaic windows overlapping [start, end], snap outward to keyframes within [start, end]
+                let mut local_wins: Vec<(f64, f64)> = Vec::new();
+                for &(ms, me) in &merged {
+                    if me <= start + 0.01 || ms >= end - 0.01 {
+                        continue;
+                    }
+                    let cs = ms.max(start);
+                    let ce = me.min(end);
+                    let snapped_s = last_keyframe_before(cs + 0.04, keyframes)
+                        .unwrap_or(start)
+                        .max(start);
+                    let snapped_e = first_keyframe_after(ce - 0.04, keyframes)
+                        .unwrap_or(end)
+                        .min(end);
+                    local_wins.push((snapped_s, snapped_e));
+                }
+                let local_wins = crate::mosaic::merge_time_windows(local_wins, 0.25);
+                if local_wins.is_empty() {
+                    out.push(SmartPiece::CopySource { start, end });
+                    continue;
+                }
+
+                let mut cursor = start;
+                for (ws, we) in local_wins {
+                    if ws > cursor + 0.05 {
+                        out.push(SmartPiece::CopySource {
+                            start: cursor,
+                            end: ws,
+                        });
+                    }
+                    let is_tail_eof = we >= total_duration - 0.08 || we >= end - 0.04;
+                    let dur = if is_tail_eof {
+                        (we - ws).max(0.04)
+                    } else {
+                        (we - ws - half_frame).max(0.04)
+                    };
+                    out.push(SmartPiece::ReencodeClip {
+                        seek_base: ws,
+                        start: ws,
+                        duration: dur,
+                        has_mosaic: true,
+                    });
+                    cursor = we;
+                }
+                if end > cursor + 0.05 {
+                    out.push(SmartPiece::CopySource {
+                        start: cursor,
+                        end,
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Pre-render ONLY mosaicked GOP clips into an `ffconcat` manifest for Advanced Export so all
+/// scaling, tonemapping, target-size 2-pass, audio mixing & subtitle logic stays 100% intact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_mosaic_concat_manifest(
+    app: &AppHandle,
+    ffmpeg: &Path,
+    req: &ExportRequest,
+    expected_duration: f64,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    cancelled: &Arc<Mutex<bool>>,
+    temp_files: &mut Vec<PathBuf>,
+) -> Result<PathBuf, String> {
+    let effective_segments: Vec<ExportSegment> = if req.is_full_file {
+        vec![ExportSegment {
+            start: 0.0,
+            end: req.total_source_duration,
+        }]
+    } else {
+        req.kept_segments.clone()
+    };
+
+    let mut keyframes = req.keyframes.clone();
+    if keyframes.is_empty() {
+        for mt in req
+            .mosaic_tracks
+            .iter()
+            .filter(|t| t.enabled && !t.keyframes.is_empty())
+        {
+            if let Ok(k1) = probe_keyframes_near(&req.input_path, mt.start_time, 20.0).await {
+                keyframes.extend(k1);
+            }
+            if let Ok(k2) = probe_keyframes_near(&req.input_path, mt.end_time, 20.0).await {
+                keyframes.extend(k2);
+            }
+        }
+        keyframes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        keyframes.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+    }
+
+    let fallback_meta = SmartCutVideoMeta {
+        codec_name: "hevc".into(),
+        fps: 30.0,
+        width: 0,
+        height: 0,
+        pix_fmt: None,
+        color_space: None,
+        color_transfer: None,
+        color_primaries: None,
+        color_range: None,
+        time_base_den: 0,
+        master_display: None,
+        max_cll: None,
+        format_name: "matroska".into(),
+    };
+    let video_meta = req.video_meta.as_ref().unwrap_or(&fallback_meta);
+    let base_pieces = build_smart_cut_plan(
+        &effective_segments,
+        &keyframes,
+        req.total_source_duration,
+        video_meta.fps,
+    );
+    let pieces = split_smart_plan_for_mosaics(
+        base_pieces,
+        &req.mosaic_tracks,
+        &keyframes,
+        req.total_source_duration,
+        video_meta.fps,
+    );
+
+    let mosaic_total = pieces
+        .iter()
+        .filter(|p| matches!(p, SmartPiece::ReencodeClip { has_mosaic: true, .. }))
+        .count();
+
+    let is_mkv_source = video_meta.format_name.contains("matroska")
+        || video_meta.format_name.contains("webm");
+    let (temp_ext, temp_fmt) = if is_mkv_source {
+        ("mkv", "matroska")
+    } else {
+        ("mov", "mov")
+    };
+
+    let mut concat_content = String::from("ffconcat version 1.0\n");
+    let escaped_src = escape_ffconcat_path(&req.input_path);
+    let mut mosaic_done = 0usize;
+
+    for piece in pieces {
+        if *cancelled.lock() {
+            return Err("导出已取消".to_string());
+        }
+        match piece {
+            SmartPiece::CopySource { start, end } => {
+                concat_content.push_str(&format!("file '{escaped_src}'\n"));
+                if start > 0.002 {
+                    concat_content.push_str(&format!("inpoint {start:.6}\n"));
+                }
+                if end < req.total_source_duration - 0.08 {
+                    concat_content.push_str(&format!("outpoint {end:.6}\n"));
+                }
+            }
+            SmartPiece::ReencodeClip {
+                seek_base,
+                start,
+                duration,
+                has_mosaic,
+            } => {
+                if !has_mosaic {
+                    // In Advanced Export, non-mosaic boundary segments will be re-encoded by the main pass anyway
+                    concat_content.push_str(&format!("file '{escaped_src}'\n"));
+                    if start > 0.002 {
+                        concat_content.push_str(&format!("inpoint {start:.6}\n"));
+                    }
+                    let end = start + duration;
+                    if end < req.total_source_duration - 0.08 {
+                        concat_content.push_str(&format!("outpoint {end:.6}\n"));
+                    }
+                    continue;
+                }
+                mosaic_done += 1;
+                let pct = if mosaic_total > 0 {
+                    ((mosaic_done - 1) as f64 / mosaic_total as f64) * 18.0
+                } else {
+                    4.0
+                };
+                let _ = app.emit(
+                    "export-progress",
+                    ExportProgressEvent {
+                        status: "running".into(),
+                        percent: pct,
+                        out_time_sec: 0.0,
+                        expected_duration_sec: expected_duration,
+                        speed: format!("打码预处理 {mosaic_done}/{mosaic_total}"),
+                        written_bytes: 0,
+                        message: format!(
+                            "进阶导出：正在渲染动态打码片段 ({mosaic_done}/{mosaic_total})..."
+                        ),
+                        output_path: req.output_path.clone(),
+                        eta_sec: None,
+                        write_bytes_per_sec: None,
+                        elapsed_sec: None,
+                    },
+                );
+                let clip_path = std::env::temp_dir().join(format!(
+                    "hdrcut_advmosaic_{}_{}.{temp_ext}",
+                    uuid::Uuid::new_v4(),
+                    mosaic_done
+                ));
+                temp_files.push(clip_path.clone());
+                crate::mosaic_render::encode_mosaic_clip(
+                    ffmpeg,
+                    req,
+                    video_meta,
+                    seek_base,
+                    start,
+                    duration,
+                    temp_fmt,
+                    &clip_path,
+                    active_pid,
+                    cancelled,
+                )
+                .await?;
+                let escaped_clip = escape_ffconcat_path(&clip_path.to_string_lossy());
+                concat_content.push_str(&format!("file '{escaped_clip}'\n"));
+            }
+        }
+    }
+
+    let concat_path =
+        std::env::temp_dir().join(format!("hdrcut_advmosaic_{}.ffconcat", uuid::Uuid::new_v4()));
+    std::fs::write(&concat_path, &concat_content)
+        .map_err(|e| format!("写入打码分段清单失败: {e}"))?;
+    temp_files.push(concat_path.clone());
+    Ok(concat_path)
 }
 
 /// Plans Head (tiny re-encode) + Keyframe-Bounded Body (99% `-c:v copy`) + Tail (tiny re-encode)
@@ -1722,6 +2100,7 @@ fn build_smart_cut_plan(
                 seek_base,
                 start: s,
                 duration: (e - s).max(0.04),
+                has_mosaic: false,
             });
             continue;
         }
@@ -1734,6 +2113,7 @@ fn build_smart_cut_plan(
                 seek_base,
                 start: s,
                 duration: dur,
+                has_mosaic: false,
             });
         }
 
@@ -1749,6 +2129,7 @@ fn build_smart_cut_plan(
                 seek_base: body_end,
                 start: body_end,
                 duration: (e - body_end).max(0.04),
+                has_mosaic: false,
             });
         }
     }
@@ -2300,6 +2681,60 @@ mod tests {
         assert!(joined.contains("adelay=1500:all=1"), "graph: {joined}");
         assert!(joined.contains("adelay=12000:all=1"), "graph: {joined}");
         assert!(joined.contains("normalize=0"), "graph: {joined}");
+    }
+
+    #[test]
+    fn test_smart_mosaic_gop_splitting() {
+        let kfs: Vec<f64> = (0..=156).map(|i| (i * 10) as f64).collect();
+        let kept = vec![ExportSegment { start: 0.0, end: 1560.0 }];
+        let base = build_smart_cut_plan(&kept, &kfs, 1560.0, 60.0);
+        let mosaic = crate::mosaic::MosaicTrack {
+            id: "m1".into(),
+            name: "人物 #1".into(),
+            class_label: Some("person".into()),
+            enabled: true,
+            style: "pixelate".into(),
+            shape: "rect".into(),
+            intensity: 50.0,
+            feather: 15.0,
+            padding: 5.0,
+            solid_color: "#000000".into(),
+            start_time: 374.0,
+            end_time: 386.0,
+            keyframes: vec![crate::mosaic::MosaicKeyframe {
+                time: 375.0,
+                x: 0.3,
+                y: 0.3,
+                w: 0.2,
+                h: 0.4,
+                confidence: 0.95,
+                is_manual: false,
+            }],
+        };
+        let split = split_smart_plan_for_mosaics(base, &[mosaic], &kfs, 1560.0, 60.0);
+        assert_eq!(split.len(), 3, "split: {:?}", split);
+        match &split[0] {
+            SmartPiece::CopySource { start, end } => {
+                assert!((*start - 0.0).abs() < 0.01);
+                assert!((*end - 370.0).abs() < 0.01);
+            }
+            _ => panic!("expected untouched CopySource before mosaic"),
+        }
+        match &split[1] {
+            SmartPiece::ReencodeClip { start, duration, has_mosaic, .. } => {
+                assert!(*has_mosaic);
+                assert!((*start - 370.0).abs() < 0.01);
+                assert!((*duration - 20.0).abs() < 0.05);
+            }
+            _ => panic!("expected local mosaic ReencodeClip"),
+        }
+        match &split[2] {
+            SmartPiece::CopySource { start, end } => {
+                assert!((*start - 390.0).abs() < 0.01);
+                assert!((*end - 1560.0).abs() < 0.01);
+            }
+            _ => panic!("expected untouched CopySource after mosaic"),
+        }
     }
 }
 

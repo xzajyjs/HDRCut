@@ -62,6 +62,20 @@ export function computeTabEditSignature(tab: TabSession): string {
       d: s.is_default,
       dl: Math.round((s.delay_sec || 0) * 1000),
     })),
+    mo: (tab.mosaicTracks || []).map((mo) => ({
+      id: mo.id,
+      n: mo.name,
+      e: mo.enabled,
+      st: mo.style,
+      sh: mo.shape,
+      in: Math.round(mo.intensity),
+      fe: Math.round(mo.feather),
+      pa: Math.round(mo.padding),
+      sc: mo.solidColor,
+      s: Math.round(mo.startTime * 1000),
+      ed: Math.round(mo.endTime * 1000),
+      kf: mo.keyframes.length,
+    })),
   });
 }
 
@@ -74,6 +88,7 @@ export function isTabDirty(tab: TabSession): boolean {
   return (
     tab.ranges.length > 0 ||
     tab.mixedTracks.length > 0 ||
+    (tab.mosaicTracks?.length || 0) > 0 ||
     tab.audioTracks.some(
       (a) =>
         a.source_kind === 'external' ||
@@ -150,6 +165,10 @@ export function serializeProject(
       enabled: s.enabled,
       is_default: s.is_default,
       delay_sec: s.delay_sec || 0,
+    })),
+    mosaic_tracks: (tab.mosaicTracks || []).map((mo) => ({
+      ...mo,
+      keyframes: mo.keyframes.map((k) => ({ ...k })),
     })),
     output_dir: tab.outputDir,
     export_format: tab.exportFormat,

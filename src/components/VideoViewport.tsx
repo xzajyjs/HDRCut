@@ -10,6 +10,7 @@ interface VideoViewportProps {
   hideNativeView: boolean;
   isDraggingFile: boolean;
   errorMsg: string | null;
+  overlayNode?: React.ReactNode;
   onImportVideo: () => void;
   onOpenProject: () => void;
   onTogglePause: () => void;
@@ -27,6 +28,7 @@ export const VideoViewport: React.FC<VideoViewportProps> = ({
   hideNativeView,
   isDraggingFile,
   errorMsg,
+  overlayNode,
   onImportVideo,
   onOpenProject,
   onTogglePause,
@@ -162,6 +164,8 @@ export const VideoViewport: React.FC<VideoViewportProps> = ({
           {t('viewport.rendering')}
         </div>
       )}
+
+      {overlayNode}
     </div>
   );
 };
