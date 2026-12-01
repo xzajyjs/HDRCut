@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  ChevronDown,
   Cpu,
   Crosshair,
   Download,
@@ -115,22 +116,26 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
           </div>
 
           {installedModels.length > 0 ? (
-            <select
-              value={
-                installedModels.some((m) => m.id === activeModelId)
-                  ? activeModelId
-                  : installedModels[0].id
-              }
-              onChange={(e) => onSelectModel(e.target.value as AiModelId)}
-              disabled={isTracking || isDownloadingModels}
-              className="w-full h-7 px-2 rounded-lg bg-zinc-950/80 border border-white/[0.1] text-[11px] font-medium text-zinc-100 focus:outline-none focus:border-cyan-400/60 cursor-pointer disabled:opacity-50"
-            >
-              {installedModels.map((m) => (
-                <option key={m.id} value={m.id} className="bg-zinc-900">
-                  {t(`mosaic.modelTier.${m.id}.name` as TranslationKey)}
-                </option>
-              ))}
-            </select>
+            <div className="relative flex items-center bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] rounded-md h-7 w-full transition-colors">
+              <Cpu className="w-3 h-3 text-cyan-400 shrink-0 ml-2 pointer-events-none" />
+              <select
+                value={
+                  installedModels.some((m) => m.id === activeModelId)
+                    ? activeModelId
+                    : installedModels[0].id
+                }
+                onChange={(e) => onSelectModel(e.target.value as AiModelId)}
+                disabled={isTracking || isDownloadingModels}
+                className="appearance-none bg-transparent w-full h-full pl-1.5 pr-6 text-[11px] font-medium text-zinc-200 outline-none truncate cursor-pointer disabled:opacity-35"
+              >
+                {installedModels.map((m) => (
+                  <option key={m.id} value={m.id} className="bg-[#111520] text-zinc-100">
+                    {t(`mosaic.modelTier.${m.id}.name` as TranslationKey)}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-3 h-3 text-zinc-400 pointer-events-none absolute right-2" />
+            </div>
           ) : (
             <div className="space-y-2">
               <div className="flex items-start gap-1.5 text-[10px] text-amber-200/90 leading-relaxed">

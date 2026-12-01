@@ -1,6 +1,6 @@
 [package]
 name = "hdrcut"
-version = "2.0.0"
+version = "2.0.1"
 description = "Lightweight, ultra-smooth, blazing-fast cross-platform lossless SDR & HDR video cutter, audio mixer, and subtitle workstation"
 authors = ["HDRCut"]
 edition = "2021"

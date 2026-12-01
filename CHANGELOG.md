@@ -7,6 +7,22 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.0.1] - 2026-12-01
+
+### English
+- **5-Tier AI Detection & Tracking Model Manager (`YOLO11n / s / m / l / x`) + Unified Dropdown Styling**:
+  - Added 5 selectable local AI model tiers ranging from blazing-fast lightweight to studio-grade precision (**Ultra Fast `YOLO11n`**, **Balanced `YOLO11s`**, **Accurate `YOLO11m`**, **High Precision `YOLO11l`**, **Ultra Studio `YOLO11x`**), with full download, switching, local `.onnx` import, and delete-to-free-space controls in **Manage Models**.
+  - Added **Hybrid VitTrack + Periodic YOLO Appearance Re-ID Re-Anchoring** on Balanced through Ultra tiers for rock-solid tracking across pose changes and occlusions.
+  - Restyled the active AI model selector dropdown in the Mosaic panel with `appearance-none` and a custom chevron to match the sleek dark studio subtitle switcher in the playback bar.
+
+### 中文
+- **5 档 AI 识别追踪模型管理（`YOLO11n / s / m / l / x`）与下拉选择样式统一**：
+  - 提供从极速轻量到极致高精共 5 档本地模型（**极速轻量 `YOLO11n`**、**均衡推荐 `YOLO11s`**、**精准进阶 `YOLO11m`**、**高精专业 `YOLO11l`**、**极致旗舰 `YOLO11x`**），支持在 **「管理模型」** 中自由下载、切换、离线导入 `.onnx` 或删除释放空间。
+  - 中高档位追踪自动启用 **VitTrack + 周期性 YOLO 外观 Re-ID 融合重锁**，提升大动作与遮挡下的持续跟拍精度。
+  - 将打码面板中的模型选择下拉框改造为与播放控制栏字幕选择器完全一致的深色无原生边框自定义下拉样式（`appearance-none` + 自定义图标与下拉箭头）。
+
+---
+
 ## [2.0.0] - 2026-12-01
 
 ### English
