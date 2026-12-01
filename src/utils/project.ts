@@ -10,6 +10,86 @@ function baseFileName(filePath: string): string {
   return idx >= 0 ? filePath.slice(idx + 1) : filePath;
 }
 
+/**
+ * Computes a deterministic JSON fingerprint of all real edits on a tab
+ * (cut ranges, audio/mixed/subtitle edits, export format & cut strategy),
+ * deliberately ignoring volatile playback position / volume / speed / panel tab.
+ */
+export function computeTabEditSignature(tab: TabSession): string {
+  if (!tab.media) return '';
+  return JSON.stringify({
+    v: tab.media.file_path,
+    cm: tab.cutMode,
+    sc: tab.smartCut,
+    ef: tab.exportFormat,
+    r: tab.ranges.map((r) => [Math.round(r.start * 1000), Math.round(r.end * 1000)]),
+    a: tab.audioTracks.map((a) => ({
+      id: a.id,
+      k: a.source_kind,
+      i: a.audio_index,
+      fp: a.file_path || '',
+      t: a.title,
+      l: a.language,
+      e: a.enabled,
+      d: a.is_default,
+      g: Math.round((a.gain_db || 0) * 100),
+      o: Math.round((a.offset_sec || 0) * 1000),
+      ts: Math.round((a.trim_start || 0) * 1000),
+      te: a.trim_end == null ? null : Math.round(a.trim_end * 1000),
+      sv: a.sync_with_video !== false,
+      cr: (a.cut_ranges || []).map((c) => [Math.round(c.start * 1000), Math.round(c.end * 1000)]),
+    })),
+    m: tab.mixedTracks.map((m) => ({
+      id: m.id,
+      si: m.source_audio_indices,
+      gb: m.gains_db,
+      st: m.source_track_ids || [],
+      gi: m.gains_by_id || {},
+      t: m.title,
+      c: m.codec,
+      n: m.normalize,
+      e: m.enabled,
+      d: m.is_default,
+    })),
+    s: tab.subtitleTracks.map((s) => ({
+      id: s.id,
+      k: s.source_kind,
+      i: s.subtitle_index ?? null,
+      fp: s.file_path || '',
+      t: s.title,
+      l: s.language,
+      e: s.enabled,
+      d: s.is_default,
+      dl: Math.round((s.delay_sec || 0) * 1000),
+    })),
+  });
+}
+
+/** Returns true only if the tab has a loaded video with unsaved edits since open or last save. */
+export function isTabDirty(tab: TabSession): boolean {
+  if (!tab.media) return false;
+  if (tab.savedSignature !== undefined) {
+    return computeTabEditSignature(tab) !== tab.savedSignature;
+  }
+  return (
+    tab.ranges.length > 0 ||
+    tab.mixedTracks.length > 0 ||
+    tab.audioTracks.some(
+      (a) =>
+        a.source_kind === 'external' ||
+        Math.abs(a.gain_db || 0) > 0.05 ||
+        Math.abs(a.offset_sec || 0) > 0.005 ||
+        (a.trim_start || 0) > 0.005 ||
+        a.trim_end != null ||
+        a.sync_with_video === false ||
+        (a.cut_ranges?.length || 0) > 0
+    ) ||
+    tab.subtitleTracks.some(
+      (s) => s.source_kind === 'external' || Math.abs(s.delay_sec || 0) > 0.005
+    )
+  );
+}
+
 export function serializeProject(
   tabs: TabSession[],
   activeTabId: string,

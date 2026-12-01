@@ -587,7 +587,7 @@ pub fn run() {
             }
         })
         .on_window_event(move |_window, event| match event {
-            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+            tauri::WindowEvent::Destroyed => {
                 player_for_close.shutdown();
             }
             _ => {}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { Scissors, Volume2, Subtitles } from 'lucide-react';
 
@@ -28,6 +29,8 @@ import { SUPPORTED_VIDEO_EXTENSIONS, getMediaFormatCapabilities } from './utils/
 import {
   applyRelinkDecisions,
   collectProjectMediaRefs,
+  computeTabEditSignature,
+  isTabDirty,
   parseProjectFile,
   serializeProject,
 } from './utils/project';
@@ -49,6 +52,7 @@ import { LanguageModal } from './components/LanguageModal';
 import { UpdateModal } from './components/UpdateModal';
 import { MissingMediaModal } from './components/MissingMediaModal';
 import { ExportModal } from './components/ExportModal';
+import { UnsavedChangesModal } from './components/UnsavedChangesModal';
 import { useI18n } from './i18n';
 
 const INITIAL_PLAYER_STATE: PlayerStateEvent = {
@@ -143,7 +147,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '1.8.2';
+const APP_VERSION = '1.8.3';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -263,6 +267,12 @@ export function App() {
   const [showDetails, setShowDetails] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [pendingCloseAction, setPendingCloseAction] = useState<{
+    kind: 'video' | 'tab' | 'window';
+    tabId?: string;
+    names: string[];
+  } | null>(null);
+  const bypassClosePromptRef = useRef(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [skimmingEnabled, setSkimmingEnabled] = useState(false);
 
@@ -843,8 +853,8 @@ export function App() {
 
   // Project (.hdrcut) Save / Export / Import / Relink Missing Media
   const handleSaveProject = useCallback(
-    async (forceSaveAs = false) => {
-      if (isExportingRef.current || isLoadingProjectRef.current) return;
+    async (forceSaveAs = false): Promise<boolean> => {
+      if (isExportingRef.current || isLoadingProjectRef.current) return false;
 
       let targetPath = !forceSaveAs ? currentProjectPathRef.current : null;
       if (!targetPath) {
@@ -864,7 +874,7 @@ export function App() {
           defaultPath,
           filters: [{ name: t('proj.fileFilterName'), extensions: ['hdrcut'] }],
         });
-        if (!chosen) return;
+        if (!chosen) return false;
         targetPath = /\.hdrcut$/i.test(chosen) ? chosen : `${chosen}.hdrcut`;
       }
 
@@ -884,6 +894,12 @@ export function App() {
           content: JSON.stringify(payload, null, 2),
         });
         setCurrentProjectPath(targetPath);
+        // Mark all currently saved tabs as clean so closing them won't prompt unnecessarily
+        setTabs((prev) =>
+          prev.map((tb) =>
+            tb.media ? { ...tb, savedSignature: computeTabEditSignature(tb) } : tb
+          )
+        );
         setExportProgress({
           status: 'done',
           percent: 100,
@@ -894,6 +910,7 @@ export function App() {
           message: t('proj.savedToast', { name: fileName }),
           output_path: targetPath,
         });
+        return true;
       } catch (err) {
         setExportProgress({
           status: 'error',
@@ -905,6 +922,7 @@ export function App() {
           message: t('proj.saveFail', { err: String(err) }),
           output_path: targetPath,
         });
+        return false;
       }
     },
     [t]
@@ -1128,7 +1146,7 @@ export function App() {
               Math.min(info.duration || 0, st.playback_time || 0)
             );
 
-            hydratedTabs.push({
+            const builtHydratedTab: TabSession = {
               ...baseTab,
               media: info,
               isAnalyzing: false,
@@ -1163,7 +1181,9 @@ export function App() {
                 : [],
               subtitleTracks: rebuiltSubs,
               outputDir: st.output_dir || getDirName(info.file_path),
-            });
+            };
+            builtHydratedTab.savedSignature = computeTabEditSignature(builtHydratedTab);
+            hydratedTabs.push(builtHydratedTab);
           } catch (err) {
             hydratedTabs.push({
               ...baseTab,
@@ -1463,7 +1483,7 @@ export function App() {
     await invoke('player_stop').catch(() => {});
   }, [handleSkimEnd, recordHistory, updateActiveTab]);
 
-  const handleCloseTab = useCallback(
+  const performCloseTab = useCallback(
     async (targetId: string) => {
       if (isExportingRef.current || isLoadingProjectRef.current) return;
       handleSkimEnd(false);
@@ -1500,6 +1520,26 @@ export function App() {
       }
     },
     [handleSkimEnd, recordHistory, syncPlayerToTab]
+  );
+
+  const handleCloseTab = useCallback(
+    async (targetId: string) => {
+      if (isExportingRef.current || isLoadingProjectRef.current) return;
+      const target = tabsRef.current.find((t) => t.id === targetId);
+      if (!target) return;
+      if (isTabDirty(target)) {
+        handleSkimEnd(false);
+        invoke('player_set_pause', { paused: true }).catch(() => {});
+        setPendingCloseAction({
+          kind: 'tab',
+          tabId: targetId,
+          names: [target.media?.file_name || 'Video'],
+        });
+        return;
+      }
+      await performCloseTab(targetId);
+    },
+    [handleSkimEnd, performCloseTab]
   );
 
   // Load video into the currently active tab
@@ -1558,33 +1598,51 @@ export function App() {
         }));
 
         const caps = getMediaFormatCapabilities(info);
+        // Select the file's real default audio & subtitle tracks (falling back to track #1),
+        // then explicitly sync libmpv after load so UI dropdown and rendered subtitle ALWAYS match 100%!
+        const defaultAudio =
+          editableAudio.length > 0
+            ? editableAudio.find((a) => a.is_default) ?? editableAudio[0]
+            : null;
+        const initialAid = defaultAudio ? defaultAudio.mpv_aid : 0;
+        const defaultSub =
+          caps.supportsSubtitleEdit && editableSubs.length > 0
+            ? editableSubs.find((s) => s.is_default) ?? editableSubs[0]
+            : null;
+        const initialSid = defaultSub ? defaultSub.mpv_sid : 0;
+
         recordHistory();
 
-        updateTab(targetTabId, (prev) => ({
-          ...prev,
-          media: info,
-          isAnalyzing: false,
-          playerError: null,
-          activePanelTab:
-            (prev.activePanelTab === 'audio' && !caps.supportsAudioEdit) ||
-            (prev.activePanelTab === 'subtitle' && !caps.supportsSubtitleEdit)
-              ? 'cut'
-              : prev.activePanelTab,
-          playerState: {
-            ...INITIAL_PLAYER_STATE,
-            duration: info.duration,
-            paused: true,
-            sid: caps.supportsSubtitleEdit && editableSubs.length > 0 ? editableSubs[0].mpv_sid : 0,
-          },
-          ranges: [],
-          draftIn: null,
-          draftOut: null,
-          audioTracks: editableAudio,
-          mixedTracks: [],
-          subtitleTracks: editableSubs,
-          activePreviewMixId: null,
-          outputDir: prev.outputDir || getDirName(info.file_path),
-        }));
+        updateTab(targetTabId, (prev) => {
+          const nextTab: TabSession = {
+            ...prev,
+            media: info,
+            isAnalyzing: false,
+            playerError: null,
+            activePanelTab:
+              (prev.activePanelTab === 'audio' && !caps.supportsAudioEdit) ||
+              (prev.activePanelTab === 'subtitle' && !caps.supportsSubtitleEdit)
+                ? 'cut'
+                : prev.activePanelTab,
+            playerState: {
+              ...INITIAL_PLAYER_STATE,
+              duration: info.duration,
+              paused: true,
+              aid: initialAid,
+              sid: initialSid,
+            },
+            ranges: [],
+            draftIn: null,
+            draftOut: null,
+            audioTracks: editableAudio,
+            mixedTracks: [],
+            subtitleTracks: editableSubs,
+            activePreviewMixId: null,
+            outputDir: prev.outputDir || getDirName(info.file_path),
+          };
+          nextTab.savedSignature = computeTabEditSignature(nextTab);
+          return nextTab;
+        });
 
         // Only drive the player if this tab is still the active tab
         if (activeTabIdRef.current === targetTabId) {
@@ -1598,6 +1656,7 @@ export function App() {
               startTime: null,
               startPaused: true,
             });
+            await invoke('player_set_subtitle_track', { sid: initialSid }).catch(() => {});
           } catch (err) {
             updateTab(targetTabId, (prev) => ({
               ...prev,
@@ -1616,7 +1675,7 @@ export function App() {
     [handleSkimEnd, recordHistory, t, updateTab]
   );
 
-  const handleCloseVideoInTab = useCallback(async () => {
+  const performCloseVideoInTab = useCallback(async () => {
     const cur = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
     if (!cur?.media) return;
     handleSkimEnd(false);
@@ -1633,6 +1692,51 @@ export function App() {
       exportFormat: prev.exportFormat,
     }));
   }, [handleSkimEnd, recordHistory, updateActiveTab]);
+
+  const handleCloseVideoInTab = useCallback(async () => {
+    const cur = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+    if (!cur?.media) return;
+    if (isTabDirty(cur)) {
+      handleSkimEnd(false);
+      invoke('player_set_pause', { paused: true }).catch(() => {});
+      setPendingCloseAction({
+        kind: 'video',
+        tabId: cur.id,
+        names: [cur.media.file_name],
+      });
+      return;
+    }
+    await performCloseVideoInTab();
+  }, [handleSkimEnd, performCloseVideoInTab]);
+
+  const executePendingClose = useCallback(
+    async (action: { kind: 'video' | 'tab' | 'window'; tabId?: string; names: string[] }) => {
+      setPendingCloseAction(null);
+      if (action.kind === 'video') {
+        await performCloseVideoInTab();
+      } else if (action.kind === 'tab' && action.tabId) {
+        await performCloseTab(action.tabId);
+      } else if (action.kind === 'window') {
+        bypassClosePromptRef.current = true;
+        await getCurrentWindow().destroy().catch(() => {});
+      }
+    },
+    [performCloseTab, performCloseVideoInTab]
+  );
+
+  const handleConfirmSaveAndClose = useCallback(async () => {
+    const action = pendingCloseAction;
+    if (!action) return;
+    const saved = await handleSaveProject(false);
+    if (!saved) return;
+    await executePendingClose(action);
+  }, [pendingCloseAction, handleSaveProject, executePendingClose]);
+
+  const handleConfirmDiscardAndClose = useCallback(async () => {
+    const action = pendingCloseAction;
+    if (!action) return;
+    await executePendingClose(action);
+  }, [pendingCloseAction, executePendingClose]);
 
   const handleImportVideo = useCallback(async () => {
     const selected = await open({
@@ -1693,6 +1797,25 @@ export function App() {
     let unlistenSaveProject: (() => void) | undefined;
     let unlistenSaveProjectAs: (() => void) | undefined;
     let unlistenOpenProject: (() => void) | undefined;
+    let unlistenWindowClose: (() => void) | undefined;
+
+    getCurrentWindow()
+      .onCloseRequested((event) => {
+        if (bypassClosePromptRef.current) return;
+        const dirtyTabs = tabsRef.current.filter(isTabDirty);
+        if (dirtyTabs.length > 0) {
+          event.preventDefault();
+          invoke('player_set_pause', { paused: true }).catch(() => {});
+          setPendingCloseAction({
+            kind: 'window',
+            names: dirtyTabs.map((tb) => tb.media?.file_name || 'Video'),
+          });
+        }
+      })
+      .then((fn) => {
+        unlistenWindowClose = fn;
+      })
+      .catch(() => {});
 
     listen<PlayerStateEvent>('mpv-state', (ev) => {
       if (performance.now() < switchGuardUntilRef.current) return;
@@ -1848,6 +1971,7 @@ export function App() {
       unlistenSaveProject?.();
       unlistenSaveProjectAs?.();
       unlistenOpenProject?.();
+      unlistenWindowClose?.();
     };
   }, []);
 
@@ -3236,6 +3360,10 @@ export function App() {
         return;
       }
 
+      if (e.key === 'Escape' && pendingCloseAction) {
+        setPendingCloseAction(null);
+        return;
+      }
       if (e.key === 'Escape' && showExportModal) {
         setShowExportModal(false);
         return;
@@ -3280,7 +3408,15 @@ export function App() {
         return;
       }
 
-      if (!media || showDetails || showUpdateModal || pendingProject || showExportModal) return;
+      if (
+        !media ||
+        showDetails ||
+        showUpdateModal ||
+        pendingProject ||
+        showExportModal ||
+        pendingCloseAction
+      )
+        return;
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -3333,6 +3469,7 @@ export function App() {
     showUpdateModal,
     showExportModal,
     pendingProject,
+    pendingCloseAction,
     updateProgress?.stage,
     handleUndo,
     handleRedo,
@@ -3788,7 +3925,8 @@ export function App() {
               needsLanguageSetup ||
               showUpdateModal ||
               Boolean(pendingProject) ||
-              showExportModal
+              showExportModal ||
+              Boolean(pendingCloseAction)
             }
             isDraggingFile={isDraggingFile}
             errorMsg={activeTab.playerError}
@@ -4211,6 +4349,15 @@ export function App() {
         }}
         onStartLosslessExport={(outPath, fmt) => void handleStartExport(outPath, fmt)}
         onStartAdvancedExport={(outPath, cfg) => void handleStartAdvancedExport(outPath, cfg)}
+      />
+
+      {/* Unsaved Changes Confirmation Modal when closing modified video / tab / window */}
+      <UnsavedChangesModal
+        open={Boolean(pendingCloseAction)}
+        fileNames={pendingCloseAction?.names ?? []}
+        onSaveAndClose={() => void handleConfirmSaveAndClose()}
+        onDiscardAndClose={() => void handleConfirmDiscardAndClose()}
+        onCancel={() => setPendingCloseAction(null)}
       />
 
       {/* First-Launch Language Selection Modal (English / 简体中文) */}

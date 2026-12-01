@@ -211,6 +211,8 @@ export interface TabSession {
   mixedTracks: MixedAudioTrackConfig[];
   subtitleTracks: EditableSubtitleTrack[];
   activePreviewMixId?: string | null;
+  /** Deterministic edit-state fingerprint captured on load/save to detect unsaved changes */
+  savedSignature?: string;
   outputDir: string;
   exportFormat: 'mkv' | 'mp4';
 }

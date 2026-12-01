@@ -519,6 +519,13 @@ const zh = {
   'exp.footerLossless': '无损直出 {fmt}',
   'exp.footerOrigQuality': '100% 原画质',
   'exp.startLossless': '立即无损导出',
+
+  // Unsaved Changes Modal
+  'unsaved.title': '存在未保存的修改',
+  'unsaved.desc': '以下视频包含尚未保存的剪辑、音轨或字幕修改。是否在关闭前保存为项目文件 (.hdrcut)？',
+  'unsaved.saveAndClose': '保存项目并关闭',
+  'unsaved.discard': '不保存直接关闭',
+  'unsaved.cancel': '取消',
 } as const;
 
 export type TranslationKey = keyof typeof zh;
@@ -1027,6 +1034,13 @@ const en: Record<TranslationKey, string> = {
   'exp.footerLossless': 'Lossless {fmt}',
   'exp.footerOrigQuality': '100% Original Quality',
   'exp.startLossless': 'Start Lossless Export',
+
+  // Unsaved Changes Modal
+  'unsaved.title': 'Unsaved Changes',
+  'unsaved.desc': 'The following video(s) have unsaved cut, audio, or subtitle edits. Save your project (.hdrcut) before closing?',
+  'unsaved.saveAndClose': 'Save & Close',
+  'unsaved.discard': "Don't Save",
+  'unsaved.cancel': 'Cancel',
 };
 
 const DICTIONARIES: Record<Locale, Record<TranslationKey, string>> = { zh, en };

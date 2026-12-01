@@ -1,6 +1,7 @@
 import React from 'react';
 import { Film, Plus, X } from 'lucide-react';
 import type { TabSession } from '../types/media';
+import { isTabDirty } from '../utils/project';
 import { useI18n } from '../i18n';
 
 interface TabBarProps {
@@ -28,11 +29,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         {tabs.map((tab, idx) => {
           const isActive = tab.id === activeTabId;
           const label = tab.media ? tab.media.file_name : t('tab.newTabLabel', { n: idx + 1 });
-          const hasEdits =
-            tab.ranges.length > 0 ||
-            tab.mixedTracks.length > 0 ||
-            tab.audioTracks.some((a) => a.source_kind === 'external') ||
-            tab.subtitleTracks.some((s) => s.source_kind === 'external');
+          const hasEdits = isTabDirty(tab);
 
           const shortcutHint =
             idx < 8

@@ -7,6 +7,23 @@ This project follows Semantic Versioning:
 
 ---
 
+## [1.8.3] - 2026-12-01
+
+### English
+- **Unsaved Changes Confirmation Prompt on Close**:
+  - Tracks real edits per tab (cuts, audio volume/offset/trims/mixes, subtitle edits) via a deterministic signature while ignoring volatile playback/zoom state.
+  - Closing a modified video, closing a modified tab (`Cmd/Ctrl+W`), or closing the app window with unsaved changes now prompts with **Save & Close / Don't Save / Cancel**; unmodified or already-saved videos close immediately with zero interruption.
+- **Fixed Initial Subtitle Mismatch on Video Open**:
+  - Opening a video now detects and selects the media's actual default subtitle track (instead of always assuming track #1) and explicitly syncs `libmpv`'s `sid` right after loading, eliminating the mismatch where the dropdown showed `#1 English` while the player rendered the file's default subtitle track.
+
+### 中文
+- **关闭未保存修改的视频时提示保存（未修改则直接关闭不打扰）**：
+  - 为每个标签页精确追踪真实剪辑/音轨/字幕修改状态（忽略播放进度、音量、缩放等浏览操作）；仅在存在未保存修改时，点击关闭视频、关闭标签页（`Cmd/Ctrl+W`）或关闭应用窗口才会弹出 **「保存项目并关闭 / 不保存直接关闭 / 取消」** 提示框，未修改或已保存的视频直接关闭不弹窗。
+- **修复打开视频后默认显示字幕与实际渲染字幕不一致的 Bug**：
+  - 打开视频时自动识别视频内封的真实默认字幕轨（不再固定硬编码为第 1 条），并在 `libmpv` 加载完成后立即显式同步字幕轨 `sid`，彻底消除下拉框显示 `#1 English` 却实际渲染默认中文字幕的错位问题。
+
+---
+
 ## [1.8.2] - 2026-12-01
 
 ### English
