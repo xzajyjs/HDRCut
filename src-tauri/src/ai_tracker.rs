@@ -340,7 +340,16 @@ pub fn run_yolo11_on_letterboxed_rgb(
     conf_thresh: f32,
 ) -> Result<Vec<DetectedObject>, String> {
     let plan = load_detector(model_path)?;
+    run_yolo11_with_plan(&plan, rgb640, video_w, video_h, conf_thresh)
+}
 
+fn run_yolo11_with_plan(
+    plan: &TractRunnable,
+    rgb640: &[u8],
+    video_w: f64,
+    video_h: f64,
+    conf_thresh: f32,
+) -> Result<Vec<DetectedObject>, String> {
     // Convert HWC u8 RGB [0..255] -> NCHW f32 [0..1]
     let plane_len = 640 * 640;
     let mut tensor_data = vec![0.0_f32; 3 * plane_len];
@@ -358,7 +367,7 @@ pub fn run_yolo11_on_letterboxed_rgb(
         .map_err(|e| format!("构造 YOLO 输入张量失败: {e}"))?;
     let outputs = plan
         .run(tvec!(input.into()))
-        .map_err(|e| format!("YOLO11n 推理失败: {e}"))?;
+        .map_err(|e| format!("YOLO11 推理失败: {e}"))?;
 
     let out_view = outputs[0]
         .to_plain_array_view::<f32>()
@@ -620,6 +629,165 @@ impl VitTracker {
 
         Ok((norm, score, in_bounds_ratio))
     }
+
+    /// Snap tracker state onto a high-confidence YOLO re-anchored box and optionally refresh template
+    /// so pose/scale changes never accumulate drift across long sequences.
+    fn reanchor(&mut self, frame_rgb: &[u8], new_box: NormalizedBox, refresh_template: bool) {
+        let fw = self.img_w as f64;
+        let fh = self.img_h as f64;
+        let clamped = new_box.clamped();
+        self.rect = [
+            clamped.x * fw,
+            clamped.y * fh,
+            (clamped.w * fw).max(8.0),
+            (clamped.h * fh).max(8.0),
+        ];
+        if refresh_template {
+            if let Ok((tmpl, _)) =
+                crop_resize_imagenet(frame_rgb, self.img_w, self.img_h, self.rect, 2.0, 128)
+            {
+                self.template_tensor = tmpl;
+            }
+        }
+    }
+}
+
+/// Fast pure-Rust RGB24 letterbox into `640x640` (matching ffmpeg pad color `0x727272`) for
+/// periodic Hybrid YOLO Re-ID verification during tracking.
+fn letterbox_rgb_640(rgb: &[u8], src_w: usize, src_h: usize) -> Vec<u8> {
+    let mut out = vec![0x72u8; 640 * 640 * 3];
+    let scale = (640.0 / src_w.max(1) as f64).min(640.0 / src_h.max(1) as f64);
+    let new_w = ((src_w as f64 * scale).round() as usize).clamp(1, 640);
+    let new_h = ((src_h as f64 * scale).round() as usize).clamp(1, 640);
+    let pad_x = (640 - new_w) / 2;
+    let pad_y = (640 - new_h) / 2;
+
+    let sx_step = src_w as f64 / new_w as f64;
+    let sy_step = src_h as f64 / new_h as f64;
+
+    for dy in 0..new_h {
+        let sy = ((dy as f64 + 0.5) * sy_step).floor().clamp(0.0, (src_h - 1) as f64) as usize;
+        let dst_row = (pad_y + dy) * 640;
+        let src_row = sy * src_w;
+        for dx in 0..new_w {
+            let sx = ((dx as f64 + 0.5) * sx_step).floor().clamp(0.0, (src_w - 1) as f64) as usize;
+            let si = (src_row + sx) * 3;
+            let di = (dst_row + pad_x + dx) * 3;
+            out[di] = rgb[si];
+            out[di + 1] = rgb[si + 1];
+            out[di + 2] = rgb[si + 2];
+        }
+    }
+    out
+}
+
+/// Compute a 64-bin normalized RGB appearance histogram inside a normalized box for Re-ID matching.
+fn compute_box_appearance_hist(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    box_norm: NormalizedBox,
+) -> [f32; 64] {
+    let mut hist = [0.0_f32; 64];
+    let x1 = ((box_norm.x * w as f64).floor() as usize).min(w.saturating_sub(1));
+    let y1 = ((box_norm.y * h as f64).floor() as usize).min(h.saturating_sub(1));
+    let x2 = (((box_norm.x + box_norm.w) * w as f64).ceil() as usize).clamp(x1 + 1, w);
+    let y2 = (((box_norm.y + box_norm.h) * h as f64).ceil() as usize).clamp(y1 + 1, h);
+
+    let step_x = ((x2 - x1) / 24).max(1);
+    let step_y = ((y2 - y1) / 24).max(1);
+    let mut cnt = 0.0_f32;
+    let mut y = y1;
+    while y < y2 {
+        let mut x = x1;
+        while x < x2 {
+            let idx = (y * w + x) * 3;
+            let rb = (rgb[idx] >> 6) as usize;
+            let gb = (rgb[idx + 1] >> 6) as usize;
+            let bb = (rgb[idx + 2] >> 6) as usize;
+            hist[(rb << 4) | (gb << 2) | bb] += 1.0;
+            cnt += 1.0;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if cnt > 0.0 {
+        for v in &mut hist {
+            *v /= cnt;
+        }
+    }
+    hist
+}
+
+/// Bhattacharyya histogram similarity in `[0.0 .. 1.0]`.
+fn hist_similarity(a: &[f32; 64], b: &[f32; 64]) -> f64 {
+    let mut s = 0.0_f64;
+    for i in 0..64 {
+        s += ((a[i] as f64) * (b[i] as f64)).sqrt();
+    }
+    s.clamp(0.0, 1.0)
+}
+
+/// Attempt Hybrid YOLO + Appearance Re-ID re-anchoring on the current frame.
+fn try_yolo_reanchor(
+    det_plan: &TractRunnable,
+    frame_rgb: &[u8],
+    work_w: usize,
+    work_h: usize,
+    target_class_id: usize,
+    target_hist: &[f32; 64],
+    vit_box: NormalizedBox,
+) -> Option<(NormalizedBox, f64, bool)> {
+    let lb = letterbox_rgb_640(frame_rgb, work_w, work_h);
+    let dets = run_yolo11_with_plan(det_plan, &lb, work_w as f64, work_h as f64, 0.22).ok()?;
+
+    let mut best: Option<(NormalizedBox, f64, f64, f64)> = None;
+    for d in dets {
+        if d.class_id != target_class_id {
+            continue;
+        }
+        let db = NormalizedBox {
+            x: d.x,
+            y: d.y,
+            w: d.w,
+            h: d.h,
+        };
+        let iou = vit_box.iou(db);
+        // Check either direct overlap or close center distance (to recover from momentary fast motion)
+        let vcx = vit_box.x + vit_box.w * 0.5;
+        let vcy = vit_box.y + vit_box.h * 0.5;
+        let dcx = db.x + db.w * 0.5;
+        let dcy = db.y + db.h * 0.5;
+        let dist = ((vcx - dcx).powi(2) + (vcy - dcy).powi(2)).sqrt();
+        let max_dist = (vit_box.w.hypot(vit_box.h) * 0.65).max(0.12);
+        if iou < 0.18 && dist > max_dist {
+            continue;
+        }
+
+        let cand_hist = compute_box_appearance_hist(frame_rgb, work_w, work_h, db);
+        let sim = hist_similarity(target_hist, &cand_hist);
+        if sim < 0.42 && iou < 0.45 {
+            continue;
+        }
+
+        let combined = 0.52 * iou + 0.33 * sim + 0.15 * d.confidence;
+        if best.map(|b| combined > b.1).unwrap_or(true) {
+            best = Some((db, combined, iou, d.confidence));
+        }
+    }
+
+    best.map(|(det_box, _comb, iou, conf)| {
+        // Blend VitTrack smoothly into YOLO's crisp silhouette
+        let blended = NormalizedBox {
+            x: vit_box.x * 0.30 + det_box.x * 0.70,
+            y: vit_box.y * 0.30 + det_box.y * 0.70,
+            w: vit_box.w * 0.30 + det_box.w * 0.70,
+            h: vit_box.h * 0.30 + det_box.h * 0.70,
+        }
+        .clamped();
+        let refresh_template = conf >= 0.52 && iou >= 0.40;
+        (blended, conf.max(0.75), refresh_template)
+    })
 }
 
 /// Crop square region (`sqrt(w*h) * factor`) around `rect` with zero padding outside bounds,
@@ -758,10 +926,10 @@ fn is_scene_cut(prev: &FrameSignature, cur: &FrameSignature) -> bool {
     (hist_l1 > 0.65 && luma_sad > 26.0) || luma_sad > 62.0
 }
 
-fn compute_working_dims(video_w: u32, video_h: u32) -> (usize, usize) {
+fn compute_working_dims(video_w: u32, video_h: u32, max_work_w: u32) -> (usize, usize) {
     let vw = video_w.max(16) as f64;
     let vh = video_h.max(16) as f64;
-    let work_w = 640.0_f64.min(vw);
+    let work_w = (max_work_w.clamp(480, 1280) as f64).min(vw);
     let scale = work_w / vw;
     let w = ((work_w / 2.0).round() as usize * 2).max(64);
     let h = (((vh * scale) / 2.0).round() as usize * 2).max(64);
@@ -858,12 +1026,14 @@ async fn decode_rgb_chunk(
     Ok(frames)
 }
 
-/// Run dynamic VitTrack single-object tracking forward (and optionally backward) until the object
-/// completely exits the frame, hits a scene cut, or reaches the duration limit.
+/// Run dynamic VitTrack (+ optional periodic Hybrid YOLO Re-ID re-anchoring on higher model tiers)
+/// forward (and optionally backward) until the object completely exits the frame, hits a scene cut,
+/// or reaches the duration limit.
 pub async fn track_object(
     app: &AppHandle,
     tracker_state: &AiTrackerState,
     tracker_model_path: &Path,
+    detector_for_reanchor: Option<(PathBuf, &'static crate::ai_models::AiModelSpec)>,
     req: TrackRequest,
     video_w: u32,
     video_h: u32,
@@ -880,14 +1050,36 @@ pub async fn track_object(
             .map_err(|e| format!("加载追踪模型线程异常: {e}"))??
     };
 
-    let sample_fps = req.sample_fps.clamp(5.0, 30.0);
+    // Apply tier-specific precision settings (FPS, working resolution, periodic YOLO Re-ID interval)
+    let tier_spec = detector_for_reanchor.as_ref().map(|(_, s)| *s);
+    let reanchor_interval = tier_spec.map(|s| s.reanchor_interval).unwrap_or(0);
+    let max_work_w = tier_spec.map(|s| s.work_width).unwrap_or(640);
+    let tier_fps = tier_spec.map(|s| s.sample_fps).unwrap_or(req.sample_fps);
+    let detector_plan: Option<TractRunnable> =
+        if reanchor_interval > 0 && req.target_class_id.is_some() {
+            if let Some((ref det_p, _)) = detector_for_reanchor {
+                let dp = det_p.clone();
+                tokio::task::spawn_blocking(move || load_detector(&dp))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    let sample_fps = tier_fps.clamp(5.0, 30.0);
     let max_dur = req.max_duration_sec.clamp(2.0, 600.0);
     let score_thresh = req.score_threshold.clamp(0.12, 0.75);
-    let (work_w, work_h) = compute_working_dims(video_w, video_h);
+    let (work_w, work_h) = compute_working_dims(video_w, video_h, max_work_w);
     let anchor_time = req.anchor_time.max(0.0);
     let init_box = req.initial_box.clamped();
     let frame_bytes = work_w * work_h * 3;
     let init_area = (init_box.w * init_box.h).max(1e-4);
+    let target_class_id = req.target_class_id;
+    let tier_label = tier_spec.map(|s| s.id.to_uppercase()).unwrap_or_else(|| "VITTRACK".into());
 
     // -----------------------------------------------------------------------
     // 1. FORWARD PASS (single streaming ffmpeg pipe from anchor_time)
@@ -953,6 +1145,7 @@ pub async fn track_object(
         .ok_or_else(|| "无法读取 ffmpeg 追踪视频流".to_string())?;
 
     let mut anchor_rgb: Option<Vec<u8>> = None;
+    let mut target_hist: Option<[f32; 64]> = None;
     let mut tracker: Option<VitTracker> = None;
     let mut prev_sig: Option<FrameSignature> = None;
     let mut forward_kfs: Vec<MosaicKeyframe> = Vec::new();
@@ -1003,6 +1196,7 @@ pub async fn track_object(
         if fwd_idx == 0 {
             let trk = VitTracker::new(plan.clone(), &buf, work_w, work_h, init_box)?;
             prev_sig = Some(compute_frame_signature(&buf, work_w, work_h));
+            target_hist = Some(compute_box_appearance_hist(&buf, work_w, work_h, init_box));
             anchor_rgb = Some(buf);
             tracker = Some(trk);
             forward_kfs.push(MosaicKeyframe {
@@ -1031,7 +1225,22 @@ pub async fn track_object(
         prev_sig = Some(cur_sig);
 
         let trk = tracker.as_mut().unwrap();
-        let (box_norm, score, in_bounds_ratio) = trk.update(&buf)?;
+        let (mut box_norm, mut score, in_bounds_ratio) = trk.update(&buf)?;
+
+        // Periodic Hybrid YOLO + Appearance Re-ID re-anchoring on Balanced/Accurate/High/Ultra tiers
+        if reanchor_interval > 0 && fwd_idx % reanchor_interval == 0 {
+            if let (Some(ref dp), Some(cls_id), Some(ref th)) =
+                (&detector_plan, target_class_id, &target_hist)
+            {
+                if let Some((re_box, re_conf, refresh)) =
+                    try_yolo_reanchor(dp, &buf, work_w, work_h, cls_id, th, box_norm)
+                {
+                    box_norm = re_box;
+                    score = score.max(re_conf);
+                    trk.reanchor(&buf, re_box, refresh);
+                }
+            }
+        }
 
         let cur_area = box_norm.w * box_norm.h;
         let exited = in_bounds_ratio < 0.22
@@ -1092,7 +1301,10 @@ pub async fn track_object(
                     current_time: t,
                     frames_processed: total_frames,
                     confidence: score,
-                    message: format!("向后追踪中... 已处理 {total_frames} 帧 (置信度 {:.0}%)", score * 100.0),
+                    message: format!(
+                        "[{tier_label}] 向后追踪中... 已处理 {total_frames} 帧 (置信度 {:.0}%)",
+                        score * 100.0
+                    ),
                 },
             );
         }
@@ -1125,6 +1337,7 @@ pub async fn track_object(
             let mut bwd_tracker = VitTracker::new(plan.clone(), anchor_buf, work_w, work_h, init_box)?;
             let mut bwd_prev_sig = compute_frame_signature(anchor_buf, work_w, work_h);
             let mut bwd_lost_streak = 0usize;
+            let mut bwd_idx = 0usize;
             let mut cursor_end = anchor_time;
             let min_time = (anchor_time - max_dur).max(0.0);
             let chunk_len = 5.0_f64;
@@ -1166,7 +1379,27 @@ pub async fn track_object(
                     }
                     bwd_prev_sig = cur_sig;
 
-                    let (box_norm, score, in_bounds_ratio) = bwd_tracker.update(&frame_buf)?;
+                    let (mut box_norm, mut score, in_bounds_ratio) = bwd_tracker.update(&frame_buf)?;
+                    bwd_idx += 1;
+                    if reanchor_interval > 0 && bwd_idx % reanchor_interval == 0 {
+                        if let (Some(ref dp), Some(cls_id), Some(ref th)) =
+                            (&detector_plan, target_class_id, &target_hist)
+                        {
+                            if let Some((re_box, re_conf, refresh)) = try_yolo_reanchor(
+                                dp,
+                                &frame_buf,
+                                work_w,
+                                work_h,
+                                cls_id,
+                                th,
+                                box_norm,
+                            ) {
+                                box_norm = re_box;
+                                score = score.max(re_conf);
+                                bwd_tracker.reanchor(&frame_buf, re_box, refresh);
+                            }
+                        }
+                    }
                     let cur_area = box_norm.w * box_norm.h;
                     let exited = in_bounds_ratio < 0.22
                         || (cur_area < init_area * 0.10
@@ -1227,7 +1460,7 @@ pub async fn track_object(
                                 frames_processed: total_frames,
                                 confidence: score,
                                 message: format!(
-                                    "向前追溯入画中... 已处理 {total_frames} 帧 (置信度 {:.0}%)",
+                                    "[{tier_label}] 向前追溯入画中... 已处理 {total_frames} 帧 (置信度 {:.0}%)",
                                     score * 100.0
                                 ),
                             },
@@ -1313,11 +1546,14 @@ mod tests {
 
     #[test]
     fn test_working_dims_even_and_bounded() {
-        let (w, h) = compute_working_dims(3840, 2160);
+        let (w, h) = compute_working_dims(3840, 2160, 640);
         assert_eq!(w, 640);
         assert_eq!(h, 360);
         assert_eq!(w % 2, 0);
         assert_eq!(h % 2, 0);
+        let (w2, h2) = compute_working_dims(3840, 2160, 960);
+        assert_eq!(w2, 960);
+        assert_eq!(h2, 540);
     }
 
     #[test]

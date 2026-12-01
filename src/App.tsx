@@ -8,6 +8,7 @@ import { Scissors, Volume2, Subtitles, ScanSearch } from 'lucide-react';
 
 import type {
   AdvancedExportConfig,
+  AiModelId,
   AiModelProgressEvent,
   AiModelStatus,
   CapturedFrame,
@@ -62,6 +63,7 @@ import { MissingMediaModal } from './components/MissingMediaModal';
 import { ExportModal } from './components/ExportModal';
 import { UnsavedChangesModal } from './components/UnsavedChangesModal';
 import { MosaicPanel } from './components/MosaicPanel';
+import { AiModelManagerModal } from './components/AiModelManagerModal';
 import {
   MosaicViewportOverlay,
   type MosaicOverlayMode,
@@ -288,8 +290,26 @@ export function App() {
 
   // Dynamic Object Mosaic (HDRCut 2.0) state
   const [aiModelStatus, setAiModelStatus] = useState<AiModelStatus | null>(null);
+  const [activeAiModelId, setActiveAiModelId] = useState<AiModelId>(() => {
+    try {
+      const saved = window.localStorage.getItem('hdrcut.activeAiModelId');
+      if (
+        saved === 'yolo11n' ||
+        saved === 'yolo11s' ||
+        saved === 'yolo11m' ||
+        saved === 'yolo11l' ||
+        saved === 'yolo11x'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'yolo11s';
+  });
   const [aiModelProgress, setAiModelProgress] = useState<AiModelProgressEvent | null>(null);
-  const [isDownloadingAiModels, setIsDownloadingAiModels] = useState(false);
+  const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+  const [showModelManager, setShowModelManager] = useState(false);
   const [isTrackingMosaic, setIsTrackingMosaic] = useState(false);
   const [trackProgress, setTrackProgress] = useState<TrackProgressEvent | null>(null);
   const [trackDirection, setTrackDirection] = useState<'bidirectional' | 'forward'>('bidirectional');
@@ -1857,7 +1877,7 @@ export function App() {
         ev.payload.status === 'error' ||
         ev.payload.status === 'cancelled'
       ) {
-        setIsDownloadingAiModels(false);
+        setDownloadingModelId(null);
         invoke<AiModelStatus>('ai_models_status')
           .then(setAiModelStatus)
           .catch(() => {});
@@ -2096,23 +2116,65 @@ export function App() {
     }).catch(() => {});
   }, [isNativeReady, media?.file_path, activeTab.id, activeTab.mosaicTracks, selectedMosaicId]);
 
-  const handleDownloadAiModels = useCallback(async () => {
-    setIsDownloadingAiModels(true);
-    setAiModelProgress(null);
+  const handleSelectAiModel = useCallback((id: AiModelId) => {
+    setActiveAiModelId(id);
     try {
-      const status = await invoke<AiModelStatus>('ai_download_models');
+      window.localStorage.setItem('hdrcut.activeAiModelId', id);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Keep activeAiModelId synced with an actually installed tier whenever modelStatus changes
+  useEffect(() => {
+    if (!aiModelStatus) return;
+    const installed = aiModelStatus.models.filter((m) => m.installed);
+    if (installed.length > 0 && !installed.some((m) => m.id === activeAiModelId)) {
+      handleSelectAiModel(installed[0].id);
+    }
+  }, [aiModelStatus, activeAiModelId, handleSelectAiModel]);
+
+  const handleDownloadAiModel = useCallback(
+    async (modelId: AiModelId) => {
+      setDownloadingModelId(modelId);
+      setAiModelProgress(null);
+      try {
+        const status = await invoke<AiModelStatus>('ai_download_models', { modelId });
+        setAiModelStatus(status);
+        // Auto-switch to the newly downloaded model so the user can use it right away!
+        if (status.models.some((m) => m.id === modelId && m.installed)) {
+          handleSelectAiModel(modelId);
+        }
+      } catch (err) {
+        setAiModelProgress({
+          status: 'error',
+          model: modelId,
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          message: String(err),
+        });
+      } finally {
+        setDownloadingModelId(null);
+      }
+    },
+    [handleSelectAiModel]
+  );
+
+  const handleDeleteAiModel = useCallback(async (modelId: string) => {
+    try {
+      const status = await invoke<AiModelStatus>('ai_delete_model', { modelId });
       setAiModelStatus(status);
+      setAiModelProgress(null);
     } catch (err) {
       setAiModelProgress({
         status: 'error',
-        model: 'all',
+        model: modelId,
         percent: 0,
         downloadedBytes: 0,
         totalBytes: 0,
         message: String(err),
       });
-    } finally {
-      setIsDownloadingAiModels(false);
     }
   }, []);
 
@@ -2120,31 +2182,43 @@ export function App() {
     invoke('ai_cancel_model_download').catch(() => {});
   }, []);
 
-  const handleImportLocalModel = useCallback(async (kind: 'detector' | 'tracker') => {
-    const selected = await open({
-      multiple: false,
-      title: kind === 'detector' ? t('mosaic.importDetector') : t('mosaic.importTracker'),
-      filters: [{ name: 'ONNX Model', extensions: ['onnx'] }],
-    });
-    if (typeof selected !== 'string') return;
-    try {
-      const status = await invoke<AiModelStatus>('ai_import_local_model', {
-        modelKind: kind,
-        sourcePath: selected,
+  const handleImportLocalModel = useCallback(
+    async (kind: string) => {
+      const selected = await open({
+        multiple: false,
+        title: kind === 'tracker' ? t('mosaic.importTracker') : t('mosaic.importDetector'),
+        filters: [{ name: 'ONNX Model', extensions: ['onnx'] }],
       });
-      setAiModelStatus(status);
-      setAiModelProgress(null);
-    } catch (err) {
-      setAiModelProgress({
-        status: 'error',
-        model: kind,
-        percent: 0,
-        downloadedBytes: 0,
-        totalBytes: 0,
-        message: String(err),
-      });
-    }
-  }, [t]);
+      if (typeof selected !== 'string') return;
+      try {
+        const status = await invoke<AiModelStatus>('ai_import_local_model', {
+          modelKind: kind,
+          sourcePath: selected,
+        });
+        setAiModelStatus(status);
+        setAiModelProgress(null);
+        if (
+          kind === 'yolo11n' ||
+          kind === 'yolo11s' ||
+          kind === 'yolo11m' ||
+          kind === 'yolo11l' ||
+          kind === 'yolo11x'
+        ) {
+          handleSelectAiModel(kind);
+        }
+      } catch (err) {
+        setAiModelProgress({
+          status: 'error',
+          model: kind,
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          message: String(err),
+        });
+      }
+    },
+    [t, handleSelectAiModel]
+  );
 
   const ensureModelsForAction = useCallback(
     async (needDetector: boolean): Promise<boolean> => {
@@ -2152,25 +2226,9 @@ export function App() {
       if (st) setAiModelStatus(st);
       const ready = Boolean(st?.trackerReady && (!needDetector || st?.detectorReady));
       if (ready) return true;
-      // Auto-trigger on-demand download seamlessly on first use!
-      setIsDownloadingAiModels(true);
-      try {
-        const nextSt = await invoke<AiModelStatus>('ai_download_models');
-        setAiModelStatus(nextSt);
-        return Boolean(nextSt.trackerReady && (!needDetector || nextSt.detectorReady));
-      } catch (err) {
-        setAiModelProgress({
-          status: 'error',
-          model: 'all',
-          percent: 0,
-          downloadedBytes: 0,
-          totalBytes: 0,
-          message: String(err),
-        });
-        return false;
-      } finally {
-        setIsDownloadingAiModels(false);
-      }
+      // Open the 5-tier Model Manager so the user can pick Fast/Balanced/Accurate/High/Ultra!
+      setShowModelManager(true);
+      return false;
     },
     [aiModelStatus]
   );
@@ -2204,6 +2262,7 @@ export function App() {
         videoW: media.video.width,
         videoH: media.video.height,
         confThreshold: 0.25,
+        modelId: activeAiModelId,
       });
       setMosaicOverlay((prev) =>
         prev ? { ...prev, detectedObjects: objs, isDetecting: false } : null
@@ -2212,14 +2271,14 @@ export function App() {
       setMosaicOverlay(null);
       setAiModelProgress({
         status: 'error',
-        model: 'detector',
+        model: activeAiModelId,
         percent: 0,
         downloadedBytes: 0,
         totalBytes: 0,
         message: String(err),
       });
     }
-  }, [media, playerState.time_pos, handleSkimEnd, ensureModelsForAction]);
+  }, [media, playerState.time_pos, handleSkimEnd, ensureModelsForAction, activeAiModelId]);
 
   const handleStartManualDraw = useCallback(async () => {
     if (!media || !media.video) return;
@@ -2268,6 +2327,8 @@ export function App() {
             anchorTime: mosaicOverlay.anchorTime,
             initialBox: box,
             direction: trackDirection,
+            modelId: activeAiModelId,
+            targetClassId: pickedObj ? pickedObj.classId : null,
             sampleFps: 15,
             maxDurationSec: 120,
             stopOnSceneCut,
@@ -2334,6 +2395,7 @@ export function App() {
       t,
       recordHistory,
       updateActiveTab,
+      activeAiModelId,
     ]
   );
 
@@ -2443,6 +2505,8 @@ export function App() {
             anchorTime: anchorT,
             initialBox: box,
             direction: 'forward',
+            modelId: activeAiModelId,
+            targetClassId: null,
             sampleFps: 15,
             maxDurationSec: 120,
             stopOnSceneCut,
@@ -3883,6 +3947,10 @@ export function App() {
         setPendingCloseAction(null);
         return;
       }
+      if (e.key === 'Escape' && showModelManager) {
+        if (!downloadingModelId) setShowModelManager(false);
+        return;
+      }
       if (e.key === 'Escape' && mosaicOverlay) {
         if (!isTrackingMosaic) {
           setMosaicOverlay(null);
@@ -3940,7 +4008,8 @@ export function App() {
         pendingProject ||
         showExportModal ||
         pendingCloseAction ||
-        mosaicOverlay
+        mosaicOverlay ||
+        showModelManager
       )
         return;
 
@@ -4459,7 +4528,8 @@ export function App() {
               Boolean(pendingProject) ||
               showExportModal ||
               Boolean(pendingCloseAction) ||
-              Boolean(mosaicOverlay)
+              Boolean(mosaicOverlay) ||
+              showModelManager
             }
             isDraggingFile={isDraggingFile}
             errorMsg={activeTab.playerError}
@@ -4742,17 +4812,19 @@ export function App() {
                 tracks={activeTab.mosaicTracks || []}
                 selectedTrackId={selectedMosaicId}
                 modelStatus={aiModelStatus}
+                activeModelId={activeAiModelId}
+                downloadingModelId={downloadingModelId}
                 modelProgress={aiModelProgress}
-                isDownloadingModels={isDownloadingAiModels}
                 isTracking={isTrackingMosaic}
                 trackProgress={trackProgress}
                 trackDirection={trackDirection}
                 stopOnSceneCut={stopOnSceneCut}
                 onChangeDirection={setTrackDirection}
                 onToggleSceneCut={setStopOnSceneCut}
-                onDownloadModels={() => void handleDownloadAiModels()}
+                onSelectModel={handleSelectAiModel}
+                onOpenModelManager={() => setShowModelManager(true)}
+                onQuickDownloadRecommended={() => void handleDownloadAiModel('yolo11s')}
                 onCancelDownloadModels={handleCancelDownloadAiModels}
-                onImportLocalModel={(kind) => void handleImportLocalModel(kind)}
                 onStartAiDetect={() => void handleStartAiDetect()}
                 onStartManualDraw={() => void handleStartManualDraw()}
                 onCancelTracking={handleCancelMosaicTracking}
@@ -4985,6 +5057,21 @@ export function App() {
         onSaveAndClose={() => void handleConfirmSaveAndClose()}
         onDiscardAndClose={() => void handleConfirmDiscardAndClose()}
         onCancel={() => setPendingCloseAction(null)}
+      />
+
+      {/* AI Detection & Tracking 5-Tier Model Manager Modal */}
+      <AiModelManagerModal
+        open={showModelManager}
+        modelStatus={aiModelStatus}
+        activeModelId={activeAiModelId}
+        downloadingModelId={downloadingModelId}
+        modelProgress={aiModelProgress}
+        onSelectModel={handleSelectAiModel}
+        onDownloadModel={(id) => void handleDownloadAiModel(id)}
+        onCancelDownload={handleCancelDownloadAiModels}
+        onDeleteModel={(id) => void handleDeleteAiModel(id)}
+        onImportLocalModel={(kind) => void handleImportLocalModel(kind)}
+        onClose={() => setShowModelManager(false)}
       />
 
       {/* First-Launch Language Selection Modal (English / 简体中文) */}

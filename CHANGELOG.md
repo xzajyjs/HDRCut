@@ -11,8 +11,8 @@ This project follows Semantic Versioning:
 
 ### English
 - **HDRCut 2.0 — Dynamic Moving Object Mosaic & Auto-Tracking**:
-  - **Local Pure-Rust AI Engine (`tract-onnx`)**: Zero external C++ runtime dependencies (`onnxruntime.dll`/`dylib`), keeping installers lightweight while running **YOLO11n (~10.2 MB)** object detection (80 COCO classes: person, car, truck, etc.) and **VitTrack (~0.7 MB)** high-speed visual tracking completely offline on both macOS Apple Silicon and Windows x64.
-  - **On-Demand Model Caching + Offline Import**: Automatically downloads compact models (~11 MB total) into the local cache on first use with multi-mirror fallback (`huggingface.co` + `hf-mirror.com`) and live progress bar, plus a **Local `.onnx` Import** option for air-gapped environments.
+  - **5-Tier Local AI Models (Fast → Studio Precision) with Full Model Manager**: Freely download, switch between, locally import (`.onnx`), or delete 5 pure-Rust offline tiers — **Ultra Fast (`YOLO11n`, ~10 MB)**, **Balanced (`YOLO11s`, ~36 MB)**, **Accurate (`YOLO11m`, ~77 MB)**, **High Precision (`YOLO11l`, ~97 MB)**, and **Ultra Studio (`YOLO11x`, ~218 MB)** — paired with the shared **VitTrack (~0.7 MB)** visual core. Higher tiers automatically unlock **Hybrid VitTrack + Periodic YOLO Appearance Re-ID Re-Anchoring** (with higher sampling FPS and working resolution) to stay rock-solid locked onto moving people across pose changes and occlusions.
+  - **On-Demand Model Caching + Offline Import**: Automatically downloads chosen models into the local cache with multi-mirror fallback (`huggingface.co` + `hf-mirror.com`), live progress bar, cancel support, and disk usage management.
   - **AI Object Picking & Arbitrary Manual Box Drawing**: Click **AI Detect Objects** on any paused frame to overlay clickable bounding boxes for every detected object, or click **Draw Box** to draw/resize any custom region (face, license plate, logo, etc.) with real WYSIWYG mosaic preview.
   - **Bidirectional & Forward Tracking Until Exit + Scene-Cut Stop**: Supports both **Bidirectional** (backward to entry + forward until exit) and **Forward-Only** tracking, automatically terminating when the target leaves the frame or a scene cut occurs. Supports per-frame manual box touch-up and **Re-track Forward** from any anchor frame.
   - **Multi-Style Dynamic Mosaic & Live HDR Preview**: Supports **Pixelate**, **Gaussian Blur**, and **Solid Bar** styles in **Rectangle** or **Ellipse** shapes with adjustable **Strength**, **Edge Feather**, **Box Padding**, and color picker — rendered live at ~30Hz via native `libmpv` GPU OSD overlay without interrupting 4K HDR hardware decoding.
@@ -20,8 +20,8 @@ This project follows Semantic Versioning:
 
 ### 中文
 - **HDRCut 2.0 首个大版本特性 — 移动物体 AI 识别与动态跟随打码**：
-  - **纯 Rust 本地 AI 推理引擎（`tract-onnx`）**：零外部 C++ 运行库依赖，安装包继续保持轻量；集成 **YOLO11n（~10.2 MB）** 80 类物体识别与 **VitTrack（~0.7 MB）** 极速视觉单目标追踪，全程本地离线运行，macOS Apple Silicon 与 Windows x64 行为完全一致。
-  - **按需自动下载缓存 + 离线导入**：首次点击使用时自动按需下载轻量模型（共约 11 MB）并永久缓存，内置多镜像自动回退（`huggingface.co` + `hf-mirror.com`）与实时进度条，同时支持「本地导入 `.onnx`」。
+  - **5 档本地 AI 识别追踪模型（极速 → 极致高精）自由下载、切换与删除**：内置完整模型管理器，支持自由选择/下载/切换/离线导入（`.onnx`）或删除释放空间，覆盖 **极速轻量 (`YOLO11n`, ~10 MB)**、**均衡推荐 (`YOLO11s`, ~36 MB)**、**精准进阶 (`YOLO11m`, ~77 MB)**、**高精专业 (`YOLO11l`, ~97 MB)**、**极致旗舰 (`YOLO11x`, ~218 MB)** 共 5 档（共享 `VitTrack ~0.7 MB` 视觉追踪核心）。高档位模型自动启用 **VitTrack + 周期性 YOLO 外观 Re-ID 融合重锁**、更高追踪帧率与更高分辨率，大幅提升复杂姿态/遮挡下的跟拍准确度。
+  - **纯 Rust 离线引擎 + 多镜像按需缓存**：基于纯 Rust `tract-onnx`（零外部 C++ 运行库依赖，安装包保持轻量），内置 `huggingface.co` + `hf-mirror.com` 多镜像自动回退、实时进度条与本地存储占用统计。
   - **AI 点选物体 + 任意区域手动框选**：在任意帧点击 **「AI 识别物体」** 即可在画面中标出人物、车辆等所有候选物体直接点选；也可点击 **「手动框选」** 任意拉框遮挡人脸、车牌、Logo 等局部区域，支持 8 方向手柄微调与所见即所得实时预览。
   - **双向 / 向后动态追踪直至离画 + 镜头切换自动停止**：支持 **「双向追踪（向前追溯入画 + 向后追至离画）」** 与 **「仅向后追踪」**，当物体完全移出画面或发生镜头切换时自动终止追踪；支持在任意帧点击 **「微调当前帧」** 修正单帧位置或 **「从此帧向后重追」**。
   - **多样式动态打码 + 原生 HDR 实时跟随预览**：支持 **像素马赛克 / 高斯模糊 / 纯色遮挡**，提供 **矩形 / 椭圆** 遮罩与 **强度、边缘羽化、边距扩展、自定义颜色** 调节；播放时通过 `libmpv` 原生 GPU OSD 层实时动态跟随预览，不破坏 4K 10-bit HDR 硬解流畅度。

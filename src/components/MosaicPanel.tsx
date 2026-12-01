@@ -1,19 +1,20 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
-  CheckCircle2,
+  Cpu,
   Crosshair,
   Download,
   Eye,
   EyeOff,
-  FolderInput,
   Loader2,
   ScanSearch,
+  Settings2,
   ShieldAlert,
   SquareDashedMousePointer,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  AiModelId,
   AiModelProgressEvent,
   AiModelStatus,
   MosaicShape,
@@ -22,24 +23,26 @@ import type {
   TrackProgressEvent,
 } from '../types/media';
 import { formatTimecode } from '../utils/timecode';
-import { useI18n } from '../i18n';
+import { useI18n, type TranslationKey } from '../i18n';
 
 interface MosaicPanelProps {
   hasMedia: boolean;
   tracks: MosaicTrack[];
   selectedTrackId: string | null;
   modelStatus: AiModelStatus | null;
+  activeModelId: AiModelId;
+  downloadingModelId: string | null;
   modelProgress: AiModelProgressEvent | null;
-  isDownloadingModels: boolean;
   isTracking: boolean;
   trackProgress: TrackProgressEvent | null;
   trackDirection: 'bidirectional' | 'forward';
   stopOnSceneCut: boolean;
   onChangeDirection: (dir: 'bidirectional' | 'forward') => void;
   onToggleSceneCut: (val: boolean) => void;
-  onDownloadModels: () => void;
+  onSelectModel: (id: AiModelId) => void;
+  onOpenModelManager: () => void;
+  onQuickDownloadRecommended: () => void;
   onCancelDownloadModels: () => void;
-  onImportLocalModel: (kind: 'detector' | 'tracker') => void;
   onStartAiDetect: () => void;
   onStartManualDraw: () => void;
   onCancelTracking: () => void;
@@ -57,17 +60,19 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
   tracks,
   selectedTrackId,
   modelStatus,
+  activeModelId,
+  downloadingModelId,
   modelProgress,
-  isDownloadingModels,
   isTracking,
   trackProgress,
   trackDirection,
   stopOnSceneCut,
   onChangeDirection,
   onToggleSceneCut,
-  onDownloadModels,
+  onSelectModel,
+  onOpenModelManager,
+  onQuickDownloadRecommended,
   onCancelDownloadModels,
-  onImportLocalModel,
   onStartAiDetect,
   onStartManualDraw,
   onCancelTracking,
@@ -78,94 +83,129 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
   onAdjustCurrentFrame,
 }) => {
   const { t } = useI18n();
-  const [showImportMenu, setShowImportMenu] = useState(false);
 
-  const modelsReady = Boolean(modelStatus?.detectorReady && modelStatus?.trackerReady);
+  const installedModels = (modelStatus?.models ?? []).filter((m) => m.installed);
+  const modelsReady = Boolean(modelStatus?.trackerReady && installedModels.length > 0);
+  const isDownloadingModels = Boolean(downloadingModelId);
   const selectedTrack = tracks.find((tr) => tr.id === selectedTrackId) ?? tracks[0] ?? null;
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      {/* Top Actions & Model Readiness */}
+      {/* Top Actions & Model Tier Switcher */}
       <div className="p-3 border-b border-white/[0.06] space-y-2.5 shrink-0">
-        {!modelsReady && (
-          <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-2">
-            <div className="flex items-start gap-2">
-              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <p className="text-[11px] text-amber-100/90 leading-relaxed">
-                {t('mosaic.modelNotReady')}
-              </p>
+        {/* Compact Active Model Bar (always visible so users can switch/manage/delete models anytime!) */}
+        <div className="p-2 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Cpu className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span className="text-[10px] font-medium text-zinc-400 shrink-0">
+                {t('mosaic.activeModel')}
+              </span>
             </div>
+            <button
+              type="button"
+              onClick={onOpenModelManager}
+              className="h-6 px-2 rounded-md bg-white/[0.07] hover:bg-cyan-500/20 border border-white/[0.09] hover:border-cyan-400/40 text-[10px] font-medium text-cyan-200 flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+            >
+              <Settings2 className="w-3 h-3" />
+              <span>
+                {t('mosaic.manageModels')} ({installedModels.length}/5)
+              </span>
+            </button>
+          </div>
 
-            {isDownloadingModels ? (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[10px] text-cyan-200">
-                  <span className="truncate">{modelProgress?.message || t('mosaic.downloading')}</span>
-                  <span className="font-mono shrink-0 ml-2">
-                    {Math.round(modelProgress?.percent ?? 0)}%
-                  </span>
-                </div>
-                <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                  <div
-                    className="h-full bg-gradient-to-r from-cyan-400 to-sky-400 transition-all duration-200"
-                    style={{ width: `${Math.min(100, Math.max(2, modelProgress?.percent ?? 4))}%` }}
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={onCancelDownloadModels}
-                  className="w-full h-6 rounded-md bg-white/[0.06] hover:bg-rose-500/20 text-[10px] text-zinc-300 hover:text-rose-200 transition-colors cursor-pointer"
-                >
-                  {t('mosaic.cancelDownload')}
-                </button>
+          {installedModels.length > 0 ? (
+            <select
+              value={
+                installedModels.some((m) => m.id === activeModelId)
+                  ? activeModelId
+                  : installedModels[0].id
+              }
+              onChange={(e) => onSelectModel(e.target.value as AiModelId)}
+              disabled={isTracking || isDownloadingModels}
+              className="w-full h-7 px-2 rounded-lg bg-zinc-950/80 border border-white/[0.1] text-[11px] font-medium text-zinc-100 focus:outline-none focus:border-cyan-400/60 cursor-pointer disabled:opacity-50"
+            >
+              {installedModels.map((m) => (
+                <option key={m.id} value={m.id} className="bg-zinc-900">
+                  {t(`mosaic.modelTier.${m.id}.name` as TranslationKey)}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="space-y-2">
+              <div className="flex items-start gap-1.5 text-[10px] text-amber-200/90 leading-relaxed">
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                <span>{t('mosaic.modelNotReady')}</span>
               </div>
-            ) : (
-              <div className="space-y-1.5">
+              {isDownloadingModels ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-cyan-200">
+                    <span className="truncate">
+                      {modelProgress?.message || t('mosaic.downloading')}
+                    </span>
+                    <span className="font-mono shrink-0 ml-2">
+                      {Math.round(modelProgress?.percent ?? 0)}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-cyan-400 to-sky-400 transition-all duration-200"
+                      style={{
+                        width: `${Math.min(100, Math.max(2, modelProgress?.percent ?? 4))}%`,
+                      }}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onCancelDownloadModels}
+                    className="w-full h-6 rounded-md bg-white/[0.06] hover:bg-rose-500/20 text-[10px] text-zinc-300 hover:text-rose-200 cursor-pointer"
+                  >
+                    {t('mosaic.cancelDownload')}
+                  </button>
+                </div>
+              ) : (
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={onDownloadModels}
-                    className="flex-1 h-7 px-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    onClick={onQuickDownloadRecommended}
+                    className="flex-1 h-7 px-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>{t('mosaic.downloadModels')}</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setShowImportMenu((v) => !v)}
-                    className="h-7 px-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-zinc-200 text-[10px] flex items-center gap-1 cursor-pointer"
-                    title={t('mosaic.importLocal')}
+                    onClick={onOpenModelManager}
+                    className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-zinc-200 text-[10px] cursor-pointer"
                   >
-                    <FolderInput className="w-3 h-3" />
-                    <span>.onnx</span>
+                    5 档可选
                   </button>
                 </div>
+              )}
+            </div>
+          )}
 
-                {showImportMenu && (
-                  <div className="grid grid-cols-2 gap-1.5 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => onImportLocalModel('detector')}
-                      className="h-6 px-2 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] text-zinc-200 truncate cursor-pointer"
-                    >
-                      {t('mosaic.importDetector')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onImportLocalModel('tracker')}
-                      className="h-6 px-2 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] text-zinc-200 truncate cursor-pointer"
-                    >
-                      {t('mosaic.importTracker')}
-                    </button>
-                  </div>
-                )}
-
-                {modelProgress?.status === 'error' && (
-                  <p className="text-[10px] text-rose-300 leading-snug">{modelProgress.message}</p>
-                )}
+          {isDownloadingModels && installedModels.length > 0 && (
+            <div className="space-y-1 pt-1 border-t border-white/[0.06]">
+              <div className="flex items-center justify-between text-[10px] text-cyan-200">
+                <span className="truncate">{modelProgress?.message || t('mosaic.downloading')}</span>
+                <span className="font-mono shrink-0 ml-1">
+                  {Math.round(modelProgress?.percent ?? 0)}%
+                </span>
               </div>
-            )}
-          </div>
-        )}
+              <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                <div
+                  className="h-full bg-cyan-400 transition-all duration-200"
+                  style={{ width: `${Math.min(100, Math.max(2, modelProgress?.percent ?? 4))}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {modelProgress?.status === 'error' && (
+            <p className="text-[10px] text-rose-300 leading-snug">{modelProgress.message}</p>
+          )}
+        </div>
 
         {/* Primary Action Buttons: AI Detect & Manual Box */}
         <div className="grid grid-cols-2 gap-2">
@@ -228,13 +268,6 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
           </label>
         </div>
 
-        {modelsReady && (
-          <div className="flex items-center gap-1.5 text-[10px] text-emerald-400/85">
-            <CheckCircle2 className="w-3 h-3 shrink-0" />
-            <span>{t('mosaic.modelsReady')} (YOLO11n + VitTrack)</span>
-          </div>
-        )}
-
         {/* Active Tracking Progress Banner */}
         {isTracking && (
           <div className="p-2 rounded-lg bg-cyan-500/10 border border-cyan-400/30 flex items-center justify-between gap-2">
@@ -265,6 +298,15 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
             </div>
             <div className="text-xs font-medium text-zinc-300">{t('mosaic.emptyTitle')}</div>
             <p className="text-[11px] text-zinc-500 leading-relaxed">{t('mosaic.emptyHint')}</p>
+            {!modelsReady && (
+              <button
+                type="button"
+                onClick={onOpenModelManager}
+                className="mt-2 h-7 px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[11px] text-cyan-300 cursor-pointer"
+              >
+                {t('mosaic.manageModels')}
+              </button>
+            )}
           </div>
         ) : (
           <>
@@ -448,7 +490,9 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[10px] text-zinc-400">
                       <span>{t('mosaic.intensity')}</span>
-                      <span className="font-mono text-zinc-200">{Math.round(selectedTrack.intensity)}%</span>
+                      <span className="font-mono text-zinc-200">
+                        {Math.round(selectedTrack.intensity)}%
+                      </span>
                     </div>
                     <input
                       type="range"
@@ -467,7 +511,9 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[10px] text-zinc-400">
                     <span>{t('mosaic.feather')}</span>
-                    <span className="font-mono text-zinc-200">{Math.round(selectedTrack.feather)}%</span>
+                    <span className="font-mono text-zinc-200">
+                      {Math.round(selectedTrack.feather)}%
+                    </span>
                   </div>
                   <input
                     type="range"
@@ -486,7 +532,9 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
                   <div className="flex items-center justify-between text-[10px] text-zinc-400">
                     <span>{t('mosaic.padding')}</span>
                     <span className="font-mono text-zinc-200">
-                      {selectedTrack.padding >= 0 ? `+${Math.round(selectedTrack.padding)}%` : `${Math.round(selectedTrack.padding)}%`}
+                      {selectedTrack.padding >= 0
+                        ? `+${Math.round(selectedTrack.padding)}%`
+                        : `${Math.round(selectedTrack.padding)}%`}
                     </span>
                   </div>
                   <input

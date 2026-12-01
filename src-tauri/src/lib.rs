@@ -405,13 +405,20 @@ fn ai_models_status(app: AppHandle) -> Result<AiModelStatus, String> {
 async fn ai_download_models(
     app: AppHandle,
     state: State<'_, AppState>,
+    model_id: Option<String>,
 ) -> Result<AiModelStatus, String> {
-    state.ai_models.download_missing(&app).await
+    let target = model_id.unwrap_or_else(|| "yolo11n".to_string());
+    state.ai_models.download_model(&app, &target).await
 }
 
 #[tauri::command]
 fn ai_cancel_model_download(state: State<'_, AppState>) {
     state.ai_models.cancel();
+}
+
+#[tauri::command]
+fn ai_delete_model(app: AppHandle, model_id: String) -> Result<AiModelStatus, String> {
+    AiModelDownloader::delete_model(&app, &model_id)
 }
 
 #[tauri::command]
@@ -451,11 +458,9 @@ async fn ai_detect_objects(
     video_w: u32,
     video_h: u32,
     conf_threshold: Option<f64>,
+    model_id: Option<String>,
 ) -> Result<Vec<DetectedObject>, String> {
-    let model_path = AiModelDownloader::detector_path(&app)?;
-    if !model_path.is_file() {
-        return Err("尚未下载 AI 物体识别模型（YOLO11n），请先点击下载或导入本地模型".to_string());
-    }
+    let (model_path, _spec) = AiModelDownloader::resolve_detector(&app, model_id.as_deref())?;
     ai_tracker::detect_objects_at_time(
         &model_path,
         &input_path,
@@ -475,11 +480,21 @@ async fn ai_track_object(
     video_w: u32,
     video_h: u32,
 ) -> Result<TrackResult, String> {
-    let model_path = AiModelDownloader::tracker_path(&app)?;
-    if !model_path.is_file() {
-        return Err("尚未下载 AI 目标追踪模型（VitTrack），请先点击下载或导入本地模型".to_string());
+    let tracker_path = AiModelDownloader::tracker_path(&app)?;
+    if !tracker_path.is_file() {
+        return Err("尚未下载 AI 目标追踪核心（VitTrack），请先在模型管理中下载任意档位模型".to_string());
     }
-    ai_tracker::track_object(&app, &state.ai_tracker, &model_path, request, video_w, video_h).await
+    let det_opt = AiModelDownloader::resolve_detector(&app, request.model_id.as_deref()).ok();
+    ai_tracker::track_object(
+        &app,
+        &state.ai_tracker,
+        &tracker_path,
+        det_opt,
+        request,
+        video_w,
+        video_h,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -550,6 +565,7 @@ pub fn run() {
             ai_models_status,
             ai_download_models,
             ai_cancel_model_download,
+            ai_delete_model,
             ai_import_local_model,
             ai_capture_frame,
             ai_detect_objects,

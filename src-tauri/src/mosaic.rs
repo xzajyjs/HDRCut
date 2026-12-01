@@ -216,6 +216,12 @@ pub struct TrackRequest {
     pub initial_box: NormalizedBox,
     /// "forward" | "bidirectional"
     pub direction: String,
+    /// Active detector/tracking tier model id: "yolo11n" | "yolo11s" | "yolo11m" | "yolo11l" | "yolo11x"
+    #[serde(default)]
+    pub model_id: Option<String>,
+    /// Optional COCO class id when tracking an AI-detected object (enables Hybrid YOLO Re-ID re-anchoring)
+    #[serde(default)]
+    pub target_class_id: Option<usize>,
     #[serde(default = "default_sample_fps")]
     pub sample_fps: f64,
     #[serde(default = "default_max_duration")]

@@ -249,17 +249,34 @@ export interface CapturedFrame {
   height: number;
 }
 
+export type AiModelId = 'yolo11n' | 'yolo11s' | 'yolo11m' | 'yolo11l' | 'yolo11x';
+
+export interface AiModelItemStatus {
+  id: AiModelId;
+  filename: string;
+  tierRank: number;
+  installed: boolean;
+  sizeBytes: number;
+  approxBytes: number;
+  speedRating: number;
+  accuracyRating: number;
+  sampleFps: number;
+  reanchorInterval: number;
+}
+
 export interface AiModelStatus {
   detectorReady: boolean;
   trackerReady: boolean;
   detectorSizeBytes: number;
   trackerSizeBytes: number;
+  totalSizeBytes: number;
   modelsDir: string;
+  models: AiModelItemStatus[];
 }
 
 export interface AiModelProgressEvent {
   status: 'downloading' | 'verifying' | 'done' | 'error' | 'cancelled';
-  model: 'detector' | 'tracker' | 'all';
+  model: string;
   percent: number;
   downloadedBytes: number;
   totalBytes: number;
