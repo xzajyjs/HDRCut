@@ -1,4 +1,7 @@
-use crate::exporter::{ExportProgressEvent, ExportRequest};
+use crate::exporter::{
+    audio_needs_timeline_filter, compute_audio_timeline_pieces, push_audio_timeline_filter,
+    resolve_mix_sources, ExportProgressEvent, ExportRequest,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -776,54 +779,113 @@ pub async fn run_advanced_export(
     }
 
     let mut next_input_idx: usize = 1;
-    let mut ext_audio_input_indices: Vec<usize> = Vec::new();
+    let mut ext_audio_input_indices: Vec<Option<usize>> = Vec::new();
+    let mut raw_source_input_idx: Option<usize> = None;
+    let mut raw_ext_audio_map: HashMap<String, usize> = HashMap::new();
+
+    let ensure_raw_source = |args: &mut Vec<String>,
+                             next_idx: &mut usize,
+                             slot: &mut Option<usize>,
+                             input_path: &str|
+     -> usize {
+        if let Some(i) = *slot {
+            return i;
+        }
+        args.push("-i".into());
+        args.push(input_path.to_string());
+        let idx = *next_idx;
+        *next_idx += 1;
+        *slot = Some(idx);
+        idx
+    };
+
+    let ensure_raw_ext = |args: &mut Vec<String>,
+                          next_idx: &mut usize,
+                          map: &mut HashMap<String, usize>,
+                          file_path: &str|
+     -> Option<usize> {
+        if let Some(&i) = map.get(file_path) {
+            return Some(i);
+        }
+        if !Path::new(file_path).is_file() {
+            return None;
+        }
+        args.push("-i".into());
+        args.push(file_path.to_string());
+        let idx = *next_idx;
+        *next_idx += 1;
+        map.insert(file_path.to_string(), idx);
+        Some(idx)
+    };
+
     if cfg.audio_mode != "none" {
         for ext_a in &req.external_audio_tracks {
             if !Path::new(&ext_a.file_path).is_file() {
+                ext_audio_input_indices.push(None);
                 continue;
             }
-            if req.is_full_file {
-                args.push("-i".into());
-                args.push(ext_a.file_path.clone());
-            } else if req.kept_segments.len() == 1 {
-                let seg = &req.kept_segments[0];
-                if seg.start > 0.005 {
-                    args.push("-ss".into());
-                    args.push(format!("{:.6}", seg.start));
-                }
-                let seg_dur = (seg.end - seg.start).max(0.05);
-                if seg.end < req.total_source_duration - 0.1 {
-                    args.push("-t".into());
-                    args.push(format!("{:.6}", seg_dur));
-                }
-                args.push("-i".into());
-                args.push(ext_a.file_path.clone());
+            let needs_filter = audio_needs_timeline_filter(
+                ext_a.offset_sec,
+                ext_a.trim_start,
+                ext_a.trim_end,
+                ext_a.sync_with_video,
+                &ext_a.cut_ranges,
+                req.is_full_file,
+                req.total_source_duration,
+                true,
+            );
+            if needs_filter {
+                let idx = ensure_raw_ext(
+                    &mut args,
+                    &mut next_input_idx,
+                    &mut raw_ext_audio_map,
+                    &ext_a.file_path,
+                );
+                ext_audio_input_indices.push(idx);
             } else {
-                let ext_concat = std::env::temp_dir()
-                    .join(format!("hdrcut_adv_exta_{}.ffconcat", uuid::Uuid::new_v4()));
-                let escaped = escape_ffconcat_path(&ext_a.file_path);
-                let mut content = String::from("ffconcat version 1.0\n");
-                for seg in &req.kept_segments {
-                    content.push_str(&format!("file '{escaped}'\n"));
-                    if seg.start > 0.001 {
-                        content.push_str(&format!("inpoint {:.6}\n", seg.start));
+                if req.is_full_file {
+                    args.push("-i".into());
+                    args.push(ext_a.file_path.clone());
+                } else if req.kept_segments.len() == 1 {
+                    let seg = &req.kept_segments[0];
+                    if seg.start > 0.005 {
+                        args.push("-ss".into());
+                        args.push(format!("{:.6}", seg.start));
                     }
-                    if seg.end < req.total_source_duration - 0.05 {
-                        content.push_str(&format!("outpoint {:.6}\n", seg.end));
+                    let seg_dur = (seg.end - seg.start).max(0.05);
+                    if seg.end < req.total_source_duration - 0.1 {
+                        args.push("-t".into());
+                        args.push(format!("{:.6}", seg_dur));
                     }
+                    args.push("-i".into());
+                    args.push(ext_a.file_path.clone());
+                } else {
+                    let ext_concat = std::env::temp_dir()
+                        .join(format!("hdrcut_adv_exta_{}.ffconcat", uuid::Uuid::new_v4()));
+                    let escaped = escape_ffconcat_path(&ext_a.file_path);
+                    let mut content = String::from("ffconcat version 1.0\n");
+                    for seg in &req.kept_segments {
+                        content.push_str(&format!("file '{escaped}'\n"));
+                        if seg.start > 0.001 {
+                            content.push_str(&format!("inpoint {:.6}\n", seg.start));
+                        }
+                        if seg.end < req.total_source_duration - 0.05 {
+                            content.push_str(&format!("outpoint {:.6}\n", seg.end));
+                        }
+                    }
+                    std::fs::write(&ext_concat, &content)
+                        .map_err(|e| format!("写入外部音轨分段清单失败: {e}"))?;
+                    temp_files.push(ext_concat.clone());
+                    args.push("-f".into());
+                    args.push("concat".into());
+                    args.push("-safe".into());
+                    args.push("0".into());
+                    args.push("-i".into());
+                    args.push(ext_concat.to_string_lossy().to_string());
                 }
-                std::fs::write(&ext_concat, &content)
-                    .map_err(|e| format!("写入外部音轨分段清单失败: {e}"))?;
-                temp_files.push(ext_concat.clone());
-                args.push("-f".into());
-                args.push("concat".into());
-                args.push("-safe".into());
-                args.push("0".into());
-                args.push("-i".into());
-                args.push(ext_concat.to_string_lossy().to_string());
+                ext_audio_input_indices.push(Some(next_input_idx));
+                next_input_idx += 1;
             }
-            ext_audio_input_indices.push(next_input_idx);
-            next_input_idx += 1;
         }
     }
 
@@ -875,32 +937,212 @@ pub async fn run_advanced_export(
         }
     }
 
-    // Build filter_complex if mixed audio tracks exist, otherwise simple -vf
-    let has_mix = cfg.audio_mode != "none" && !req.mixed_audio_tracks.is_empty();
-    if has_mix {
-        let mut fc_parts: Vec<String> = Vec::new();
-        fc_parts.push(format!("[0:v:0]{}[vout]", vf_steps.join(",")));
+    // Build filter_complex if any audio tracks are edited (offset/trim/cut/unlinked) or mixed, otherwise simple -vf
+    let mut audio_fc_parts: Vec<String> = Vec::new();
+    let mut internal_filtered_pads: Vec<Option<String>> = Vec::new();
+    let mut external_filtered_pads: Vec<Option<String>> = Vec::new();
+    let mut mixed_out_pads: Vec<Option<String>> = Vec::new();
+
+    if cfg.audio_mode != "none" {
+        for (i, track) in req.keep_audio_tracks.iter().enumerate() {
+            let needs_filter = audio_needs_timeline_filter(
+                track.offset_sec,
+                track.trim_start,
+                track.trim_end,
+                track.sync_with_video,
+                &track.cut_ranges,
+                req.is_full_file,
+                req.total_source_duration,
+                false,
+            );
+            if needs_filter {
+                let raw_idx = ensure_raw_source(
+                    &mut args,
+                    &mut next_input_idx,
+                    &mut raw_source_input_idx,
+                    &req.input_path,
+                );
+                let pieces = compute_audio_timeline_pieces(
+                    &req.kept_segments,
+                    req.is_full_file,
+                    req.total_source_duration,
+                    expected_duration,
+                    track.offset_sec,
+                    track.trim_start,
+                    track.trim_end,
+                    track.sync_with_video,
+                    &track.cut_ranges,
+                );
+                let pad = push_audio_timeline_filter(
+                    &format!("{raw_idx}:a:{}", track.audio_index),
+                    &pieces,
+                    0.0,
+                    expected_duration,
+                    &format!("adv_ia{i}"),
+                    &mut audio_fc_parts,
+                );
+                internal_filtered_pads.push(Some(pad));
+            } else {
+                internal_filtered_pads.push(None);
+            }
+        }
+
+        for (i, ext_a) in req.external_audio_tracks.iter().enumerate() {
+            let Some(in_idx) = ext_audio_input_indices.get(i).copied().flatten() else {
+                external_filtered_pads.push(None);
+                continue;
+            };
+            let needs_filter = audio_needs_timeline_filter(
+                ext_a.offset_sec,
+                ext_a.trim_start,
+                ext_a.trim_end,
+                ext_a.sync_with_video,
+                &ext_a.cut_ranges,
+                req.is_full_file,
+                req.total_source_duration,
+                true,
+            );
+            if needs_filter {
+                let pieces = compute_audio_timeline_pieces(
+                    &req.kept_segments,
+                    req.is_full_file,
+                    req.total_source_duration,
+                    expected_duration,
+                    ext_a.offset_sec,
+                    ext_a.trim_start,
+                    ext_a.trim_end,
+                    ext_a.sync_with_video,
+                    &ext_a.cut_ranges,
+                );
+                let pad = push_audio_timeline_filter(
+                    &format!("{in_idx}:a:0"),
+                    &pieces,
+                    0.0,
+                    expected_duration,
+                    &format!("adv_ea{i}"),
+                    &mut audio_fc_parts,
+                );
+                external_filtered_pads.push(Some(pad));
+            } else {
+                external_filtered_pads.push(None);
+            }
+        }
+
         for (m_idx, mix) in req.mixed_audio_tracks.iter().enumerate() {
-            if mix.source_audio_indices.is_empty() {
+            let resolved_sources = resolve_mix_sources(mix);
+            if resolved_sources.is_empty() {
+                mixed_out_pads.push(None);
                 continue;
             }
             let mut mix_inputs = String::new();
-            for (s_pos, &src_aidx) in mix.source_audio_indices.iter().enumerate() {
-                let gain = mix.gains_db.get(s_pos).copied().unwrap_or(0.0);
+            let mut valid_count = 0usize;
+            for (s_pos, src) in resolved_sources.iter().enumerate() {
                 let label = format!("m{m_idx}_s{s_pos}");
-                if gain.abs() > 0.05 {
-                    fc_parts.push(format!("[0:a:{src_aidx}]volume={gain:.2}dB[{label}]"));
+                if src.source_kind == "external" {
+                    let Some(ref fp) = src.file_path else {
+                        continue;
+                    };
+                    let Some(raw_ext_idx) = ensure_raw_ext(
+                        &mut args,
+                        &mut next_input_idx,
+                        &mut raw_ext_audio_map,
+                        fp,
+                    ) else {
+                        continue;
+                    };
+                    let pieces = compute_audio_timeline_pieces(
+                        &req.kept_segments,
+                        req.is_full_file,
+                        req.total_source_duration,
+                        expected_duration,
+                        src.offset_sec,
+                        src.trim_start,
+                        src.trim_end,
+                        src.sync_with_video,
+                        &src.cut_ranges,
+                    );
+                    let pad = push_audio_timeline_filter(
+                        &format!("{raw_ext_idx}:a:0"),
+                        &pieces,
+                        src.gain_db,
+                        expected_duration,
+                        &label,
+                        &mut audio_fc_parts,
+                    );
+                    mix_inputs.push_str(&format!("[{pad}]"));
+                    valid_count += 1;
                 } else {
-                    fc_parts.push(format!("[0:a:{src_aidx}]anull[{label}]"));
+                    let Some(src_aidx) = src.audio_index else {
+                        continue;
+                    };
+                    let needs_filter = audio_needs_timeline_filter(
+                        src.offset_sec,
+                        src.trim_start,
+                        src.trim_end,
+                        src.sync_with_video,
+                        &src.cut_ranges,
+                        req.is_full_file,
+                        req.total_source_duration,
+                        false,
+                    );
+                    if needs_filter {
+                        let raw_idx = ensure_raw_source(
+                            &mut args,
+                            &mut next_input_idx,
+                            &mut raw_source_input_idx,
+                            &req.input_path,
+                        );
+                        let pieces = compute_audio_timeline_pieces(
+                            &req.kept_segments,
+                            req.is_full_file,
+                            req.total_source_duration,
+                            expected_duration,
+                            src.offset_sec,
+                            src.trim_start,
+                            src.trim_end,
+                            src.sync_with_video,
+                            &src.cut_ranges,
+                        );
+                        let pad = push_audio_timeline_filter(
+                            &format!("{raw_idx}:a:{src_aidx}"),
+                            &pieces,
+                            src.gain_db,
+                            expected_duration,
+                            &label,
+                            &mut audio_fc_parts,
+                        );
+                        mix_inputs.push_str(&format!("[{pad}]"));
+                    } else if src.gain_db.abs() > 0.05 {
+                        audio_fc_parts.push(format!("[0:a:{src_aidx}]volume={:.2}dB[{label}]", src.gain_db));
+                        mix_inputs.push_str(&format!("[{label}]"));
+                    } else {
+                        audio_fc_parts.push(format!("[0:a:{src_aidx}]anull[{label}]"));
+                        mix_inputs.push_str(&format!("[{label}]"));
+                    }
+                    valid_count += 1;
                 }
-                mix_inputs.push_str(&format!("[{label}]"));
             }
-            let norm_flag = if mix.normalize { 1 } else { 0 };
-            let n = mix.source_audio_indices.len();
-            fc_parts.push(format!(
-                "{mix_inputs}amix=inputs={n}:duration=longest:dropout_transition=0:normalize={norm_flag},asetpts=N/SR/TB[mixout{m_idx}]"
-            ));
+            if valid_count == 0 {
+                mixed_out_pads.push(None);
+                continue;
+            }
+            let out_pad = format!("mixout{m_idx}");
+            if valid_count == 1 {
+                audio_fc_parts.push(format!("{mix_inputs}asetpts=N/SR/TB[{out_pad}]"));
+            } else {
+                let norm_flag = if mix.normalize { 1 } else { 0 };
+                audio_fc_parts.push(format!(
+                    "{mix_inputs}amix=inputs={valid_count}:duration=longest:dropout_transition=0:normalize={norm_flag},asetpts=N/SR/TB[{out_pad}]"
+                ));
+            }
+            mixed_out_pads.push(Some(out_pad));
         }
+    }
+
+    if !audio_fc_parts.is_empty() {
+        let mut fc_parts: Vec<String> = Vec::new();
+        fc_parts.push(format!("[0:v:0]{}[vout]", vf_steps.join(",")));
+        fc_parts.extend(audio_fc_parts);
         args.push("-filter_complex".into());
         args.push(fc_parts.join(";"));
         args.push("-map".into());
@@ -948,16 +1190,36 @@ pub async fn run_advanced_export(
         args.push("-an".into());
     } else {
         let (acodec, ab_kbps) = resolve_audio_codec(&cfg.audio_mode);
+        let (filtered_codec, filtered_kbps) = if acodec == "copy" {
+            if container == "mkv" {
+                ("flac", None)
+            } else {
+                ("aac", Some(320))
+            }
+        } else {
+            (acodec, ab_kbps)
+        };
         let mut out_a: usize = 0;
 
-        for track in &req.keep_audio_tracks {
-            args.push("-map".into());
-            args.push(format!("0:a:{}", track.audio_index));
-            args.push(format!("-c:a:{out_a}"));
-            args.push(acodec.into());
-            if let Some(kb) = ab_kbps {
-                args.push(format!("-b:a:{out_a}"));
-                args.push(format!("{kb}k"));
+        for (i, track) in req.keep_audio_tracks.iter().enumerate() {
+            if let Some(ref pad) = internal_filtered_pads.get(i).and_then(|x| x.as_ref()) {
+                args.push("-map".into());
+                args.push(format!("[{pad}]"));
+                args.push(format!("-c:a:{out_a}"));
+                args.push(filtered_codec.into());
+                if let Some(kb) = filtered_kbps {
+                    args.push(format!("-b:a:{out_a}"));
+                    args.push(format!("{kb}k"));
+                }
+            } else {
+                args.push("-map".into());
+                args.push(format!("0:a:{}", track.audio_index));
+                args.push(format!("-c:a:{out_a}"));
+                args.push(acodec.into());
+                if let Some(kb) = ab_kbps {
+                    args.push(format!("-b:a:{out_a}"));
+                    args.push(format!("{kb}k"));
+                }
             }
             args.push(format!("-metadata:s:a:{out_a}"));
             args.push(format!("title={}", track.title));
@@ -977,16 +1239,27 @@ pub async fn run_advanced_export(
         }
 
         for (ext_pos, ext_a) in req.external_audio_tracks.iter().enumerate() {
-            let Some(&in_idx) = ext_audio_input_indices.get(ext_pos) else {
+            let Some(in_idx) = ext_audio_input_indices.get(ext_pos).copied().flatten() else {
                 continue;
             };
-            args.push("-map".into());
-            args.push(format!("{in_idx}:a:0"));
-            args.push(format!("-c:a:{out_a}"));
-            args.push(acodec.into());
-            if let Some(kb) = ab_kbps {
-                args.push(format!("-b:a:{out_a}"));
-                args.push(format!("{kb}k"));
+            if let Some(ref pad) = external_filtered_pads.get(ext_pos).and_then(|x| x.as_ref()) {
+                args.push("-map".into());
+                args.push(format!("[{pad}]"));
+                args.push(format!("-c:a:{out_a}"));
+                args.push(filtered_codec.into());
+                if let Some(kb) = filtered_kbps {
+                    args.push(format!("-b:a:{out_a}"));
+                    args.push(format!("{kb}k"));
+                }
+            } else {
+                args.push("-map".into());
+                args.push(format!("{in_idx}:a:0"));
+                args.push(format!("-c:a:{out_a}"));
+                args.push(acodec.into());
+                if let Some(kb) = ab_kbps {
+                    args.push(format!("-b:a:{out_a}"));
+                    args.push(format!("{kb}k"));
+                }
             }
             args.push(format!("-metadata:s:a:{out_a}"));
             args.push(format!("title={}", ext_a.title));
@@ -1006,19 +1279,14 @@ pub async fn run_advanced_export(
         }
 
         for (m_idx, mix) in req.mixed_audio_tracks.iter().enumerate() {
-            if mix.source_audio_indices.is_empty() {
+            let Some(ref out_pad) = mixed_out_pads.get(m_idx).and_then(|x| x.as_ref()) else {
                 continue;
-            }
-            let (m_codec, m_kbps) = if acodec == "copy" {
-                ("aac", Some(256))
-            } else {
-                (acodec, ab_kbps)
             };
             args.push("-map".into());
-            args.push(format!("[mixout{m_idx}]"));
+            args.push(format!("[{out_pad}]"));
             args.push(format!("-c:a:{out_a}"));
-            args.push(m_codec.into());
-            if let Some(kb) = m_kbps {
+            args.push(filtered_codec.into());
+            if let Some(kb) = filtered_kbps {
                 args.push(format!("-b:a:{out_a}"));
                 args.push(format!("{kb}k"));
             }

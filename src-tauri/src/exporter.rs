@@ -10,6 +10,10 @@ use tokio::process::Command;
 use crate::bins::find_binary;
 use crate::media_probe::probe_keyframes_near;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ExportSegment {
     pub start: f64,
@@ -23,13 +27,50 @@ pub struct ExportAudioTrack {
     pub title: String,
     pub language: Option<String>,
     pub is_default: bool,
+    #[serde(default)]
+    pub offset_sec: f64,
+    #[serde(default)]
+    pub trim_start: f64,
+    #[serde(default)]
+    pub trim_end: Option<f64>,
+    #[serde(default = "default_true")]
+    pub sync_with_video: bool,
+    #[serde(default)]
+    pub cut_ranges: Vec<ExportSegment>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ExportMixSource {
+    /// "internal" | "external"
+    pub source_kind: String,
+    #[serde(default)]
+    pub audio_index: Option<usize>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub gain_db: f64,
+    #[serde(default)]
+    pub offset_sec: f64,
+    #[serde(default)]
+    pub trim_start: f64,
+    #[serde(default)]
+    pub trim_end: Option<f64>,
+    #[serde(default = "default_true")]
+    pub sync_with_video: bool,
+    #[serde(default)]
+    pub cut_ranges: Vec<ExportSegment>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ExportMixedAudioTrack {
+    #[serde(default)]
     pub source_audio_indices: Vec<usize>,
     /// Optional per-track gain in dB (0.0 = unchanged)
+    #[serde(default)]
     pub gains_db: Vec<f64>,
+    /// Unified internal + external mix sources (with per-source gain, offset, trim & cuts)
+    #[serde(default)]
+    pub sources: Vec<ExportMixSource>,
     pub title: String,
     /// "flac" (default lossless), "pcm_s24le", or "aac"
     pub codec: String,
@@ -58,6 +99,16 @@ pub struct ExportExternalAudioTrack {
     pub title: String,
     pub language: Option<String>,
     pub is_default: bool,
+    #[serde(default)]
+    pub offset_sec: f64,
+    #[serde(default)]
+    pub trim_start: f64,
+    #[serde(default)]
+    pub trim_end: Option<f64>,
+    #[serde(default = "default_true")]
+    pub sync_with_video: bool,
+    #[serde(default)]
+    pub cut_ranges: Vec<ExportSegment>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -466,53 +517,114 @@ impl ExportManager {
         // Input 1.. = imported external audio files
         // Input N.. = imported external subtitle files
         let mut next_input_idx: usize = 1;
-        let mut ext_audio_input_indices: Vec<usize> = Vec::new();
+        // Attach external audio inputs (untouched ones use fast copy-ready inputs; edited ones use raw uncut inputs)
+        let mut ext_audio_input_indices: Vec<Option<usize>> = Vec::new();
+        let mut raw_source_input_idx: Option<usize> = None;
+        let mut raw_ext_audio_map: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
+        let ensure_raw_source = |args: &mut Vec<String>,
+                                 next_idx: &mut usize,
+                                 slot: &mut Option<usize>,
+                                 input_path: &str|
+         -> usize {
+            if let Some(i) = *slot {
+                return i;
+            }
+            args.push("-i".into());
+            args.push(input_path.to_string());
+            let idx = *next_idx;
+            *next_idx += 1;
+            *slot = Some(idx);
+            idx
+        };
+
+        let ensure_raw_ext = |args: &mut Vec<String>,
+                              next_idx: &mut usize,
+                              map: &mut std::collections::HashMap<String, usize>,
+                              file_path: &str|
+         -> Option<usize> {
+            if let Some(&i) = map.get(file_path) {
+                return Some(i);
+            }
+            if !Path::new(file_path).is_file() {
+                return None;
+            }
+            args.push("-i".into());
+            args.push(file_path.to_string());
+            let idx = *next_idx;
+            *next_idx += 1;
+            map.insert(file_path.to_string(), idx);
+            Some(idx)
+        };
+
         for ext_a in &req.external_audio_tracks {
             if !Path::new(&ext_a.file_path).is_file() {
+                ext_audio_input_indices.push(None);
                 continue;
             }
-            if req.is_full_file {
-                args.push("-i".into());
-                args.push(ext_a.file_path.clone());
-            } else if req.kept_segments.len() == 1 {
-                let seg = &req.kept_segments[0];
-                if seg.start > 0.005 {
-                    args.push("-ss".into());
-                    args.push(format!("{:.6}", seg.start));
-                }
-                let seg_dur = (seg.end - seg.start).max(0.05);
-                if seg.end < req.total_source_duration - 0.1 {
-                    args.push("-t".into());
-                    args.push(format!("{:.6}", seg_dur));
-                }
-                args.push("-i".into());
-                args.push(ext_a.file_path.clone());
+            let needs_filter = audio_needs_timeline_filter(
+                ext_a.offset_sec,
+                ext_a.trim_start,
+                ext_a.trim_end,
+                ext_a.sync_with_video,
+                &ext_a.cut_ranges,
+                req.is_full_file,
+                req.total_source_duration,
+                true,
+            );
+            if needs_filter {
+                let idx = ensure_raw_ext(
+                    &mut args,
+                    &mut next_input_idx,
+                    &mut raw_ext_audio_map,
+                    &ext_a.file_path,
+                );
+                ext_audio_input_indices.push(idx);
             } else {
-                let ext_concat = std::env::temp_dir()
-                    .join(format!("hdrcut_exta_{}.ffconcat", uuid::Uuid::new_v4()));
-                let escaped = escape_ffconcat_path(&ext_a.file_path);
-                let mut content = String::from("ffconcat version 1.0\n");
-                for seg in &req.kept_segments {
-                    content.push_str(&format!("file '{escaped}'\n"));
-                    if seg.start > 0.001 {
-                        content.push_str(&format!("inpoint {:.6}\n", seg.start));
+                if req.is_full_file {
+                    args.push("-i".into());
+                    args.push(ext_a.file_path.clone());
+                } else if req.kept_segments.len() == 1 {
+                    let seg = &req.kept_segments[0];
+                    if seg.start > 0.005 {
+                        args.push("-ss".into());
+                        args.push(format!("{:.6}", seg.start));
                     }
-                    if seg.end < req.total_source_duration - 0.05 {
-                        content.push_str(&format!("outpoint {:.6}\n", seg.end));
+                    let seg_dur = (seg.end - seg.start).max(0.05);
+                    if seg.end < req.total_source_duration - 0.1 {
+                        args.push("-t".into());
+                        args.push(format!("{:.6}", seg_dur));
                     }
+                    args.push("-i".into());
+                    args.push(ext_a.file_path.clone());
+                } else {
+                    let ext_concat = std::env::temp_dir()
+                        .join(format!("hdrcut_exta_{}.ffconcat", uuid::Uuid::new_v4()));
+                    let escaped = escape_ffconcat_path(&ext_a.file_path);
+                    let mut content = String::from("ffconcat version 1.0\n");
+                    for seg in &req.kept_segments {
+                        content.push_str(&format!("file '{escaped}'\n"));
+                        if seg.start > 0.001 {
+                            content.push_str(&format!("inpoint {:.6}\n", seg.start));
+                        }
+                        if seg.end < req.total_source_duration - 0.05 {
+                            content.push_str(&format!("outpoint {:.6}\n", seg.end));
+                        }
+                    }
+                    std::fs::write(&ext_concat, &content)
+                        .map_err(|e| format!("写入外部音轨分段清单失败: {e}"))?;
+                    temp_files.push(ext_concat.clone());
+                    args.push("-f".into());
+                    args.push("concat".into());
+                    args.push("-safe".into());
+                    args.push("0".into());
+                    args.push("-i".into());
+                    args.push(ext_concat.to_string_lossy().to_string());
                 }
-                std::fs::write(&ext_concat, &content)
-                    .map_err(|e| format!("写入外部音轨分段清单失败: {e}"))?;
-                temp_files.push(ext_concat.clone());
-                args.push("-f".into());
-                args.push("concat".into());
-                args.push("-safe".into());
-                args.push("0".into());
-                args.push("-i".into());
-                args.push(ext_concat.to_string_lossy().to_string());
+                ext_audio_input_indices.push(Some(next_input_idx));
+                next_input_idx += 1;
             }
-            ext_audio_input_indices.push(next_input_idx);
-            next_input_idx += 1;
         }
 
         let mut ext_sub_input_indices: Vec<Option<usize>> = Vec::new();
@@ -558,30 +670,206 @@ impl ExportManager {
             }
         }
 
-        // Build filter_complex if any mixed audio tracks are requested
+        // Build filter_complex for edited audio tracks (shifted/trimmed/cut/unlinked) AND mixed audio tracks (internal + external)
         let mut filter_parts: Vec<String> = Vec::new();
+        let mut internal_filtered_pads: Vec<Option<String>> = Vec::new();
+        for (i, track) in req.keep_audio_tracks.iter().enumerate() {
+            let needs_filter = audio_needs_timeline_filter(
+                track.offset_sec,
+                track.trim_start,
+                track.trim_end,
+                track.sync_with_video,
+                &track.cut_ranges,
+                req.is_full_file,
+                req.total_source_duration,
+                false,
+            );
+            if needs_filter {
+                let raw_idx = ensure_raw_source(
+                    &mut args,
+                    &mut next_input_idx,
+                    &mut raw_source_input_idx,
+                    &req.input_path,
+                );
+                let pieces = compute_audio_timeline_pieces(
+                    &req.kept_segments,
+                    req.is_full_file,
+                    req.total_source_duration,
+                    expected_duration,
+                    track.offset_sec,
+                    track.trim_start,
+                    track.trim_end,
+                    track.sync_with_video,
+                    &track.cut_ranges,
+                );
+                let out_lbl = push_audio_timeline_filter(
+                    &format!("{raw_idx}:a:{}", track.audio_index),
+                    &pieces,
+                    0.0,
+                    expected_duration,
+                    &format!("ia{i}"),
+                    &mut filter_parts,
+                );
+                internal_filtered_pads.push(Some(out_lbl));
+            } else {
+                internal_filtered_pads.push(None);
+            }
+        }
+
+        let mut external_filtered_pads: Vec<Option<String>> = Vec::new();
+        for (i, ext_a) in req.external_audio_tracks.iter().enumerate() {
+            let Some(in_idx) = ext_audio_input_indices.get(i).copied().flatten() else {
+                external_filtered_pads.push(None);
+                continue;
+            };
+            let needs_filter = audio_needs_timeline_filter(
+                ext_a.offset_sec,
+                ext_a.trim_start,
+                ext_a.trim_end,
+                ext_a.sync_with_video,
+                &ext_a.cut_ranges,
+                req.is_full_file,
+                req.total_source_duration,
+                true,
+            );
+            if needs_filter {
+                let pieces = compute_audio_timeline_pieces(
+                    &req.kept_segments,
+                    req.is_full_file,
+                    req.total_source_duration,
+                    expected_duration,
+                    ext_a.offset_sec,
+                    ext_a.trim_start,
+                    ext_a.trim_end,
+                    ext_a.sync_with_video,
+                    &ext_a.cut_ranges,
+                );
+                let out_lbl = push_audio_timeline_filter(
+                    &format!("{in_idx}:a:0"),
+                    &pieces,
+                    0.0,
+                    expected_duration,
+                    &format!("ea{i}"),
+                    &mut filter_parts,
+                );
+                external_filtered_pads.push(Some(out_lbl));
+            } else {
+                external_filtered_pads.push(None);
+            }
+        }
+
+        let mut mixed_out_pads: Vec<Option<String>> = Vec::new();
         for (m_idx, mix) in req.mixed_audio_tracks.iter().enumerate() {
-            if mix.source_audio_indices.is_empty() {
+            let resolved_sources = resolve_mix_sources(mix);
+            if resolved_sources.is_empty() {
+                mixed_out_pads.push(None);
                 continue;
             }
             let mut mix_inputs = String::new();
-            for (s_pos, &src_aidx) in mix.source_audio_indices.iter().enumerate() {
-                let gain = mix.gains_db.get(s_pos).copied().unwrap_or(0.0);
+            let mut valid_count = 0usize;
+            for (s_pos, src) in resolved_sources.iter().enumerate() {
                 let label = format!("m{m_idx}_s{s_pos}");
-                if gain.abs() > 0.05 {
-                    filter_parts.push(format!(
-                        "[0:a:{src_aidx}]volume={gain:.2}dB[{label}]"
-                    ));
+                if src.source_kind == "external" {
+                    let Some(ref fp) = src.file_path else {
+                        continue;
+                    };
+                    let Some(raw_ext_idx) = ensure_raw_ext(
+                        &mut args,
+                        &mut next_input_idx,
+                        &mut raw_ext_audio_map,
+                        fp,
+                    ) else {
+                        continue;
+                    };
+                    let pieces = compute_audio_timeline_pieces(
+                        &req.kept_segments,
+                        req.is_full_file,
+                        req.total_source_duration,
+                        expected_duration,
+                        src.offset_sec,
+                        src.trim_start,
+                        src.trim_end,
+                        src.sync_with_video,
+                        &src.cut_ranges,
+                    );
+                    let pad = push_audio_timeline_filter(
+                        &format!("{raw_ext_idx}:a:0"),
+                        &pieces,
+                        src.gain_db,
+                        expected_duration,
+                        &label,
+                        &mut filter_parts,
+                    );
+                    mix_inputs.push_str(&format!("[{pad}]"));
+                    valid_count += 1;
                 } else {
-                    filter_parts.push(format!("[0:a:{src_aidx}]anull[{label}]"));
+                    let Some(src_aidx) = src.audio_index else {
+                        continue;
+                    };
+                    let needs_filter = audio_needs_timeline_filter(
+                        src.offset_sec,
+                        src.trim_start,
+                        src.trim_end,
+                        src.sync_with_video,
+                        &src.cut_ranges,
+                        req.is_full_file,
+                        req.total_source_duration,
+                        false,
+                    );
+                    if needs_filter {
+                        let raw_idx = ensure_raw_source(
+                            &mut args,
+                            &mut next_input_idx,
+                            &mut raw_source_input_idx,
+                            &req.input_path,
+                        );
+                        let pieces = compute_audio_timeline_pieces(
+                            &req.kept_segments,
+                            req.is_full_file,
+                            req.total_source_duration,
+                            expected_duration,
+                            src.offset_sec,
+                            src.trim_start,
+                            src.trim_end,
+                            src.sync_with_video,
+                            &src.cut_ranges,
+                        );
+                        let pad = push_audio_timeline_filter(
+                            &format!("{raw_idx}:a:{src_aidx}"),
+                            &pieces,
+                            src.gain_db,
+                            expected_duration,
+                            &label,
+                            &mut filter_parts,
+                        );
+                        mix_inputs.push_str(&format!("[{pad}]"));
+                    } else if src.gain_db.abs() > 0.05 {
+                        filter_parts.push(format!(
+                            "[0:a:{src_aidx}]volume={:.2}dB[{label}]",
+                            src.gain_db
+                        ));
+                        mix_inputs.push_str(&format!("[{label}]"));
+                    } else {
+                        filter_parts.push(format!("[0:a:{src_aidx}]anull[{label}]"));
+                        mix_inputs.push_str(&format!("[{label}]"));
+                    }
+                    valid_count += 1;
                 }
-                mix_inputs.push_str(&format!("[{label}]"));
             }
-            let norm_flag = if mix.normalize { 1 } else { 0 };
-            let n = mix.source_audio_indices.len();
-            filter_parts.push(format!(
-                "{mix_inputs}amix=inputs={n}:duration=longest:dropout_transition=0:normalize={norm_flag},asetpts=N/SR/TB[mixout{m_idx}]"
-            ));
+            if valid_count == 0 {
+                mixed_out_pads.push(None);
+                continue;
+            }
+            let out_pad = format!("mixout{m_idx}");
+            if valid_count == 1 {
+                filter_parts.push(format!("{mix_inputs}asetpts=N/SR/TB[{out_pad}]"));
+            } else {
+                let norm_flag = if mix.normalize { 1 } else { 0 };
+                filter_parts.push(format!(
+                    "{mix_inputs}amix=inputs={valid_count}:duration=longest:dropout_transition=0:normalize={norm_flag},asetpts=N/SR/TB[{out_pad}]"
+                ));
+            }
+            mixed_out_pads.push(Some(out_pad));
         }
 
         if !filter_parts.is_empty() {
@@ -616,13 +904,28 @@ impl ExportManager {
             }
         }
 
-        // Map independent (unmixed) audio tracks — STRICTLY ZERO RE-ENCODE
+        // Map independent (unmixed) audio tracks — ZERO RE-ENCODE when untouched; lossless FLAC/AAC when timeline-edited
         let mut out_audio_idx: usize = 0;
-        for track in &req.keep_audio_tracks {
-            args.push("-map".into());
-            args.push(format!("0:a:{}", track.audio_index));
-            args.push(format!("-c:a:{out_audio_idx}"));
-            args.push("copy".into());
+        for (i, track) in req.keep_audio_tracks.iter().enumerate() {
+            if let Some(ref pad) = internal_filtered_pads.get(i).and_then(|x| x.as_ref()) {
+                args.push("-map".into());
+                args.push(format!("[{pad}]"));
+                args.push(format!("-c:a:{out_audio_idx}"));
+                if is_mp4 {
+                    args.push("aac".into());
+                    args.push(format!("-b:a:{out_audio_idx}"));
+                    args.push("320k".into());
+                } else {
+                    args.push("flac".into());
+                    args.push(format!("-compression_level:a:{out_audio_idx}"));
+                    args.push("5".into());
+                }
+            } else {
+                args.push("-map".into());
+                args.push(format!("0:a:{}", track.audio_index));
+                args.push(format!("-c:a:{out_audio_idx}"));
+                args.push("copy".into());
+            }
             args.push(format!("-metadata:s:a:{out_audio_idx}"));
             args.push(format!("title={}", track.title));
             if is_mp4 {
@@ -644,15 +947,30 @@ impl ExportManager {
             out_audio_idx += 1;
         }
 
-        // Map imported external audio tracks — STRICTLY `-c:a copy` (zero re-encode!)
+        // Map imported external audio tracks — ZERO RE-ENCODE when untouched; lossless FLAC/AAC when timeline-edited
         for (i, ext_a) in req.external_audio_tracks.iter().enumerate() {
-            let Some(&in_idx) = ext_audio_input_indices.get(i) else {
+            let Some(in_idx) = ext_audio_input_indices.get(i).copied().flatten() else {
                 continue;
             };
-            args.push("-map".into());
-            args.push(format!("{in_idx}:a:0"));
-            args.push(format!("-c:a:{out_audio_idx}"));
-            args.push("copy".into());
+            if let Some(ref pad) = external_filtered_pads.get(i).and_then(|x| x.as_ref()) {
+                args.push("-map".into());
+                args.push(format!("[{pad}]"));
+                args.push(format!("-c:a:{out_audio_idx}"));
+                if is_mp4 {
+                    args.push("aac".into());
+                    args.push(format!("-b:a:{out_audio_idx}"));
+                    args.push("320k".into());
+                } else {
+                    args.push("flac".into());
+                    args.push(format!("-compression_level:a:{out_audio_idx}"));
+                    args.push("5".into());
+                }
+            } else {
+                args.push("-map".into());
+                args.push(format!("{in_idx}:a:0"));
+                args.push(format!("-c:a:{out_audio_idx}"));
+                args.push("copy".into());
+            }
             args.push(format!("-metadata:s:a:{out_audio_idx}"));
             args.push(format!("title={}", ext_a.title));
             if is_mp4 {
@@ -676,11 +994,11 @@ impl ExportManager {
 
         // Map mixed audio tracks — lossless FLAC (or PCM / ALAC in MP4 / AAC)
         for (m_idx, mix) in req.mixed_audio_tracks.iter().enumerate() {
-            if mix.source_audio_indices.is_empty() {
+            let Some(ref out_pad) = mixed_out_pads.get(m_idx).and_then(|x| x.as_ref()) else {
                 continue;
-            }
+            };
             args.push("-map".into());
-            args.push(format!("[mixout{m_idx}]"));
+            args.push(format!("[{out_pad}]"));
             args.push(format!("-c:a:{out_audio_idx}"));
             match mix.codec.as_str() {
                 "pcm_s24le" => {
@@ -1623,6 +1941,217 @@ fn kill_process(pid: u32) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AudioPiece {
+    pub src_start: f64,
+    pub src_end: f64,
+    pub out_start: f64,
+}
+
+pub(crate) fn audio_needs_timeline_filter(
+    offset_sec: f64,
+    trim_start: f64,
+    trim_end: Option<f64>,
+    sync_with_video: bool,
+    cut_ranges: &[ExportSegment],
+    is_full_file: bool,
+    total_source_duration: f64,
+    is_external: bool,
+) -> bool {
+    if offset_sec.abs() > 0.005 || trim_start > 0.005 || !cut_ranges.is_empty() {
+        return true;
+    }
+    if !sync_with_video && !is_full_file {
+        return true;
+    }
+    if let Some(te) = trim_end {
+        if is_external || te < total_source_duration - 0.05 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_mix_sources(mix: &ExportMixedAudioTrack) -> Vec<ExportMixSource> {
+    if !mix.sources.is_empty() {
+        return mix.sources.clone();
+    }
+    mix.source_audio_indices
+        .iter()
+        .enumerate()
+        .map(|(i, &idx)| ExportMixSource {
+            source_kind: "internal".to_string(),
+            audio_index: Some(idx),
+            file_path: None,
+            gain_db: mix.gains_db.get(i).copied().unwrap_or(0.0),
+            offset_sec: 0.0,
+            trim_start: 0.0,
+            trim_end: None,
+            sync_with_video: true,
+            cut_ranges: Vec::new(),
+        })
+        .collect()
+}
+
+/// Computes exact `(src_start, src_end, out_start)` audio slices on the final output timeline,
+/// supporting positive/negative offsets, head/tail trims, sync-with-video cuts, and per-track independent cuts.
+pub(crate) fn compute_audio_timeline_pieces(
+    kept_segments: &[ExportSegment],
+    is_full_file: bool,
+    total_source_duration: f64,
+    expected_output_duration: f64,
+    offset_sec: f64,
+    trim_start: f64,
+    trim_end: Option<f64>,
+    sync_with_video: bool,
+    cut_ranges: &[ExportSegment],
+) -> Vec<AudioPiece> {
+    // Step 1: Build base timeline-to-output windows `(tl_start, tl_end, out_base)`
+    let mut windows: Vec<(f64, f64, f64)> = Vec::new();
+    if sync_with_video {
+        if is_full_file || kept_segments.is_empty() {
+            let dur = total_source_duration.max(expected_output_duration).max(0.05);
+            windows.push((0.0, dur, 0.0));
+        } else {
+            let mut out_cursor = 0.0;
+            for seg in kept_segments {
+                let len = (seg.end - seg.start).max(0.0);
+                if len > 0.01 {
+                    windows.push((seg.start, seg.end, out_cursor));
+                    out_cursor += len;
+                }
+            }
+        }
+    } else {
+        let dur = expected_output_duration.max(0.05);
+        windows.push((0.0, dur, 0.0));
+    }
+
+    // Step 2: Subtract any per-track independent cut_ranges (timeline coordinates)
+    if !cut_ranges.is_empty() {
+        let mut sorted_cuts = cut_ranges.to_vec();
+        sorted_cuts.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        for cut in &sorted_cuts {
+            if cut.end <= cut.start + 0.01 {
+                continue;
+            }
+            let mut next_windows: Vec<(f64, f64, f64)> = Vec::new();
+            for (ws, we, out_base) in windows {
+                if cut.end <= ws || cut.start >= we {
+                    next_windows.push((ws, we, out_base));
+                } else {
+                    if cut.start > ws + 0.01 {
+                        next_windows.push((ws, cut.start, out_base));
+                    }
+                    if cut.end < we - 0.01 {
+                        next_windows.push((cut.end, we, out_base + (cut.end - ws)));
+                    }
+                }
+            }
+            windows = next_windows;
+        }
+    }
+
+    // Step 3: Intersect with clip's active timeline window `[offset + trim_start, offset + trim_end]`
+    let safe_trim_start = trim_start.max(0.0);
+    let clip_start = offset_sec + safe_trim_start;
+    let clip_end = match trim_end {
+        Some(te) => offset_sec + te.max(safe_trim_start),
+        None => f64::INFINITY,
+    };
+
+    let mut pieces: Vec<AudioPiece> = Vec::new();
+    for (ws, we, out_base) in windows {
+        let ia = ws.max(clip_start);
+        let ib = we.min(clip_end);
+        if ib - ia > 0.01 {
+            let src_start = (ia - offset_sec).max(0.0);
+            let src_end = (ib - offset_sec).max(src_start + 0.01);
+            let out_start = (out_base + (ia - ws)).max(0.0);
+            pieces.push(AudioPiece {
+                src_start,
+                src_end,
+                out_start,
+            });
+        }
+    }
+    pieces
+}
+
+/// Appends FFmpeg `filter_complex` stages for a single audio track's timeline pieces + optional gain,
+/// returning the output pad label (guaranteed to match `expected_duration`).
+pub(crate) fn push_audio_timeline_filter(
+    input_spec: &str,
+    pieces: &[AudioPiece],
+    gain_db: f64,
+    expected_duration: f64,
+    label_prefix: &str,
+    filter_parts: &mut Vec<String>,
+) -> String {
+    let out_label = format!("{label_prefix}_out");
+    let safe_dur = expected_duration.max(0.05);
+
+    if pieces.is_empty() {
+        filter_parts.push(format!(
+            "anullsrc=r=48000:cl=stereo:d={safe_dur:.6},atrim=0:{safe_dur:.6},asetpts=PTS-STARTPTS[{out_label}]"
+        ));
+        return out_label;
+    }
+
+    if pieces.len() == 1 {
+        let p = &pieces[0];
+        let mut chain = vec![
+            format!("atrim=start={:.6}:end={:.6}", p.src_start, p.src_end),
+            "asetpts=PTS-STARTPTS".to_string(),
+        ];
+        if gain_db.abs() > 0.05 {
+            chain.push(format!("volume={gain_db:.2}dB"));
+        }
+        let delay_ms = (p.out_start * 1000.0).round() as i64;
+        if delay_ms >= 5 {
+            chain.push(format!("adelay={delay_ms}:all=1"));
+        }
+        chain.push(format!("apad=whole_dur={safe_dur:.6}"));
+        chain.push(format!("atrim=0:{safe_dur:.6}"));
+        chain.push("asetpts=PTS-STARTPTS".to_string());
+        filter_parts.push(format!("[{input_spec}]{}[{out_label}]", chain.join(",")));
+        return out_label;
+    }
+
+    // Multiple non-overlapping pieces: split once, trim+delay each, then mix at unity gain (`normalize=0`)
+    let k = pieces.len();
+    let mut split_outs = String::new();
+    for j in 0..k {
+        split_outs.push_str(&format!("[{label_prefix}_sp{j}]"));
+    }
+    filter_parts.push(format!("[{input_spec}]asplit={k}{split_outs}"));
+
+    let mut branch_labels = String::new();
+    for (j, p) in pieces.iter().enumerate() {
+        let mut chain = vec![
+            format!("atrim=start={:.6}:end={:.6}", p.src_start, p.src_end),
+            "asetpts=PTS-STARTPTS".to_string(),
+        ];
+        if gain_db.abs() > 0.05 {
+            chain.push(format!("volume={gain_db:.2}dB"));
+        }
+        let delay_ms = (p.out_start * 1000.0).round() as i64;
+        if delay_ms >= 5 {
+            chain.push(format!("adelay={delay_ms}:all=1"));
+        }
+        let pc_lbl = format!("{label_prefix}_pc{j}");
+        filter_parts.push(format!(
+            "[{label_prefix}_sp{j}]{}[{pc_lbl}]",
+            chain.join(",")
+        ));
+        branch_labels.push_str(&format!("[{pc_lbl}]"));
+    }
+    filter_parts.push(format!(
+        "{branch_labels}amix=inputs={k}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur={safe_dur:.6},atrim=0:{safe_dur:.6},asetpts=PTS-STARTPTS[{out_label}]"
+    ));
+    out_label
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1670,6 +2199,98 @@ mod tests {
             }
             _ => panic!("expected CopySource body"),
         }
+    }
+
+    #[test]
+    fn test_audio_timeline_offset_and_trim_pieces() {
+        // Full 60s video; audio shifted +5s, head-trimmed 2s, tail-trimmed at 30s
+        // Active clip on timeline = [5+2, 5+30] = [7, 35], playing src [2, 30] at out_start = 7
+        let pieces = compute_audio_timeline_pieces(
+            &[],
+            true,
+            60.0,
+            60.0,
+            5.0,
+            2.0,
+            Some(30.0),
+            true,
+            &[],
+        );
+        assert_eq!(pieces.len(), 1);
+        assert!((pieces[0].src_start - 2.0).abs() < 0.01);
+        assert!((pieces[0].src_end - 30.0).abs() < 0.01);
+        assert!((pieces[0].out_start - 7.0).abs() < 0.01);
+
+        // Negative offset (-4s): timeline [0, 60] plays src [4, 64] starting at out_start = 0
+        let neg = compute_audio_timeline_pieces(&[], true, 60.0, 60.0, -4.0, 0.0, None, true, &[]);
+        assert_eq!(neg.len(), 1);
+        assert!((neg[0].src_start - 4.0).abs() < 0.01);
+        assert!((neg[0].src_end - 64.0).abs() < 0.01);
+        assert!((neg[0].out_start - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_audio_timeline_sync_vs_independent_cuts() {
+        // Video keeps [0..10] and [20..40] (output duration = 30s)
+        let kept = vec![
+            ExportSegment { start: 0.0, end: 10.0 },
+            ExportSegment { start: 20.0, end: 40.0 },
+        ];
+        // Track has independent cut [25..30] on timeline while synced with video
+        let cuts = vec![ExportSegment { start: 25.0, end: 30.0 }];
+        let pieces = compute_audio_timeline_pieces(
+            &kept,
+            false,
+            40.0,
+            30.0,
+            0.0,
+            0.0,
+            None,
+            true,
+            &cuts,
+        );
+        // Expect 3 pieces:
+        // 1) src [0..10] at out 0
+        // 2) src [20..25] at out 10
+        // 3) src [30..40] at out 20 (leaving 5s silence gap at out [15..20]!)
+        assert_eq!(pieces.len(), 3, "pieces: {:?}", pieces);
+        assert!((pieces[0].src_start - 0.0).abs() < 0.01 && (pieces[0].out_start - 0.0).abs() < 0.01);
+        assert!((pieces[1].src_start - 20.0).abs() < 0.01 && (pieces[1].out_start - 10.0).abs() < 0.01);
+        assert!((pieces[2].src_start - 30.0).abs() < 0.01 && (pieces[2].out_start - 20.0).abs() < 0.01);
+
+        // Unlinked (`sync_with_video = false`): continuous [0..30] ignoring video cut
+        let unlinked = compute_audio_timeline_pieces(
+            &kept,
+            false,
+            40.0,
+            30.0,
+            2.0,
+            0.0,
+            None,
+            false,
+            &[],
+        );
+        assert_eq!(unlinked.len(), 1);
+        assert!((unlinked[0].src_start - 0.0).abs() < 0.01);
+        assert!((unlinked[0].src_end - 28.0).abs() < 0.01);
+        assert!((unlinked[0].out_start - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_push_audio_timeline_filter_graph() {
+        let pieces = vec![
+            AudioPiece { src_start: 0.0, src_end: 5.0, out_start: 1.5 },
+            AudioPiece { src_start: 10.0, src_end: 15.0, out_start: 12.0 },
+        ];
+        let mut parts = Vec::new();
+        let pad = push_audio_timeline_filter("1:a:0", &pieces, 3.0, 20.0, "t0", &mut parts);
+        assert_eq!(pad, "t0_out");
+        let joined = parts.join(";");
+        assert!(joined.contains("asplit=2"), "graph: {joined}");
+        assert!(joined.contains("volume=3.00dB"), "graph: {joined}");
+        assert!(joined.contains("adelay=1500:all=1"), "graph: {joined}");
+        assert!(joined.contains("adelay=12000:all=1"), "graph: {joined}");
+        assert!(joined.contains("normalize=0"), "graph: {joined}");
     }
 }
 

@@ -1,5 +1,5 @@
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::{c_int, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -16,6 +16,14 @@ use crate::mpv_ffi::{
 use crate::mpv_mac_gl::MacEmbeddedRenderer;
 #[cfg(not(target_os = "macos"))]
 use crate::mpv_view::NativeVideoView;
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct PreviewMixSource {
+    pub mpv_aid: i64,
+    pub gain_db: f64,
+    #[serde(default)]
+    pub offset_sec: f64,
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct PlayerStateEvent {
@@ -238,6 +246,8 @@ impl MpvPlayer {
                 Some(t) if t > 0.05 => format!("{t:.3}"),
                 _ => "none".to_string(),
             };
+            let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
+            let _ = core.lib.set_prop_f64(core.handle, "audio-delay", 0.0);
             let _ = core.lib.set_prop_str(core.handle, "start", &start_val);
             let _ = core.lib.set_prop_f64(core.handle, "sub-delay", 0.0);
             let _ = core
@@ -332,11 +342,89 @@ impl MpvPlayer {
     pub fn set_audio_track(&self, aid: i64) -> Result<(), String> {
         let guard = self.core.lock();
         let core = guard.as_ref().ok_or("播放器尚未初始化")?;
-        if aid <= 0 {
+        // Always tear down any active live mix filter graph before selecting a normal track
+        let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
+        let res = if aid <= 0 {
             core.lib.set_prop_str(core.handle, "aid", "no")
         } else {
             core.lib.set_prop_i64(core.handle, "aid", aid)
+        };
+        if res.is_ok() {
+            self.last_state.lock().aid = aid.max(0);
         }
+        res
+    }
+
+    pub fn set_audio_delay(&self, seconds: f64) -> Result<(), String> {
+        let guard = self.core.lock();
+        let core = guard.as_ref().ok_or("播放器尚未初始化")?;
+        core.lib.set_prop_f64(core.handle, "audio-delay", seconds)
+    }
+
+    /// Real-time auditioning of a mixed audio track (internal + external sources, per-track dB gains,
+    /// per-track timeline offsets, and optional normalization) via libmpv's native `lavfi-complex`.
+    pub fn set_audio_mix(
+        &self,
+        sources: &[PreviewMixSource],
+        normalize: bool,
+    ) -> Result<(), String> {
+        let guard = self.core.lock();
+        let core = guard.as_ref().ok_or("播放器尚未初始化")?;
+
+        let valid: Vec<&PreviewMixSource> = sources.iter().filter(|s| s.mpv_aid > 0).collect();
+        if valid.is_empty() {
+            let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
+            return Ok(());
+        }
+
+        // Clear any existing graph and unselect `aid` first so libmpv never rejects `[aidN]` as already selected
+        let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
+        let _ = core.lib.set_prop_str(core.handle, "aid", "no");
+
+        // Handle positive AND negative source offsets accurately:
+        // Shift global `audio-delay` to `min_offset`, and add non-negative `adelay = (offset_i - min_offset)` per branch.
+        let min_offset = valid
+            .iter()
+            .map(|s| s.offset_sec)
+            .fold(f64::INFINITY, f64::min);
+        let base_delay = if min_offset.is_finite() { min_offset } else { 0.0 };
+        let _ = core.lib.set_prop_f64(core.handle, "audio-delay", base_delay);
+
+        let mut parts: Vec<String> = Vec::new();
+        let mut labels = String::new();
+        for (i, src) in valid.iter().enumerate() {
+            let mut chain: Vec<String> = Vec::new();
+            if src.gain_db.abs() > 0.05 {
+                chain.push(format!("volume={:.2}dB", src.gain_db));
+            }
+            let rel_delay_ms = ((src.offset_sec - base_delay) * 1000.0).round() as i64;
+            if rel_delay_ms >= 5 {
+                chain.push(format!("adelay={rel_delay_ms}:all=1"));
+            }
+            if chain.is_empty() {
+                chain.push("anull".to_string());
+            }
+            let out_lbl = format!("mx{i}");
+            parts.push(format!("[aid{}]{}[{out_lbl}]", src.mpv_aid, chain.join(",")));
+            labels.push_str(&format!("[{out_lbl}]"));
+        }
+
+        let norm_flag = if normalize { 1 } else { 0 };
+        let n = valid.len();
+        if n == 1 {
+            // Single valid source fallback
+            let graph = parts[0].replace("[mx0]", "[ao]");
+            core.lib.set_prop_str(core.handle, "lavfi-complex", &graph)?;
+        } else {
+            parts.push(format!(
+                "{labels}amix=inputs={n}:duration=longest:dropout_transition=0:normalize={norm_flag}[ao]"
+            ));
+            let graph = parts.join(";");
+            core.lib.set_prop_str(core.handle, "lavfi-complex", &graph)?;
+        }
+
+        self.last_state.lock().aid = -1;
+        Ok(())
     }
 
     pub fn set_subtitle_track(&self, sid: i64) -> Result<(), String> {
@@ -385,6 +473,9 @@ impl MpvPlayer {
     pub fn add_audio_file(&self, path: &str) -> Result<i64, String> {
         let guard = self.core.lock();
         let core = guard.as_ref().ok_or("播放器尚未初始化")?;
+        // Clear any active mix filter graph so `audio-add ... select` cleanly assigns & reports `aid`
+        let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
+        let _ = core.lib.set_prop_f64(core.handle, "audio-delay", 0.0);
         core.lib
             .run_command(core.handle, &["audio-add", path, "select"])?;
         let assigned_aid = core.lib.get_prop_i64(core.handle, "aid").unwrap_or(1);

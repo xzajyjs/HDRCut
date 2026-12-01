@@ -7,6 +7,36 @@ This project follows Semantic Versioning:
 
 ---
 
+## [1.8.0] - 2026-12-01
+
+### English
+- **Multi-Track Interactive Audio Timeline (Drag to Shift, Individual Trim & Cut, Default Sync-All)**:
+  - Upgraded the bottom timeline into a full multi-track NLE workspace displaying **Video (`V1`)**, every **Internal & External Audio Track (`A1`..`An`)**, and **Mixed Tracks (`M1`..`Mn`)** under a unified playhead and skimmer.
+  - **Drag Audio Clips to Shift Timing**: Drag any audio track horizontally on the timeline (with magnetic snapping to `0s`, playhead, and video cut edges) to adjust its timeline offset (`offset_sec`) with live `libmpv` audio-delay preview.
+  - **Independent Edge Trimming & Per-Track Cuts**: Drag left/right handles on any audio clip to trim its head/tail independently without losing sync, or apply `[I]`/`[O]` ranges to cut out a section on a single audio track only.
+  - **Default Sync-With-Video Cutting**: Default `[I]`/`[O]` cut ranges cut video and all synced audio tracks together; each audio track lane also provides a 1-click **Sync / Solo** toggle and a **Reset** button. Untouched audio tracks continue using strictly zero re-encode `-c:a copy`, while shifted/trimmed/independently cut tracks render sample-accurately in both Lossless and Advanced Export.
+- **Real-Time Mixed Audio Audition, Full Mix Editing & Immediate Mixing After Importing External Audio**:
+  - Added live `libmpv` `lavfi-complex` auditioning for mixed audio tracks (accessible from Audio Panel cards, Timeline `M1..Mn` lanes, and the Playback Bar dropdown), with real-time audio updates while adjusting dB gain sliders or normalization.
+  - Added an **Edit** button on every mixed track to reopen and modify source tracks, per-track dB gains, codec, normalization, and title at any time.
+  - Fixed a bug where importing an external audio track did not immediately unlock the **Mix Tracks** workflow — internal and imported external audio tracks can now be mixed together immediately across live preview, Lossless Export, Advanced Export, and `.hdrcut` projects.
+- **Resizable Workspace Panels with Persistent Layout**:
+  - Added smooth draggable vertical (Video ↔ Right Inspector) and horizontal (Workspace ↔ Bottom Multi-Track Timeline) splitters with double-click reset and automatic `localStorage` persistence so your preferred panel proportions are remembered across launches.
+
+### 中文
+- **多轨道交互式时间轴（音轨展示、拖动移位、独立裁剪与默认同步裁剪）**：
+  - 底部时间轴全新升级为多轨剪辑视图，在同一时间标尺与播放头下清晰展示 **视频轨（`V1`）**、全部 **内封与外挂音轨（`A1`..`An`）** 及 **混合音轨（`M1`..`Mn`）**。
+  - **直接拖动音轨移动时间位置**：在时间轴上左右拖动任意音轨条即可调整时间偏移（自动吸附 `0s`、播放头与视频切点），并在播放器中实时同步试听偏移效果。
+  - **单条音轨独立裁剪**：拖动音轨条左右边缘手柄即可单独裁剪该音轨的开头/结尾（保持声画同步不跑偏），也支持对单条音轨单独应用 `[I]/[O]` 区间裁剪或一键重置。
+  - **默认全轨道同步裁剪 + 自由切换独立模式**：默认的设入点/设出点（`[I]/[O]`）会同步裁剪视频轨及全部同步状态的音轨，同时每条音轨均可一键切换 **「同步 / 独立」**；未改动的音轨在无损导出时依然保持 100% 零重编码 `-c:a copy`，经过移位或独立裁剪的音轨在无损导出与进阶导出中均精确生效。
+- **修复混合音轨实时试听、参数编辑及导入音轨后无法立即混音的问题**：
+  - 新增混合音轨 **实时试听**（基于 `libmpv` 原生 `lavfi-complex` 实时混音，支持在音轨面板、时间轴混合轨与底栏下拉框一键试听，编辑时拖动 dB 增益滑块即可边调边听）。
+  - 为每条已创建的混合音轨新增 **「编辑」** 按钮，随时修改参与混音的源轨道、各轨 dB 增益、防爆音衰减、编码格式与名称。
+  - 修复导入外挂音轨后无法立即混合音轨的缺陷：现在导入外挂音轨后即可立刻与原视频音轨或其他外挂音轨进行混音，实时试听、无损导出、进阶导出与 `.hdrcut` 项目保存均完整支持。
+- **可自由拖动调整各分区尺寸比例并自动记忆保存**：
+  - 在视频区与右侧检查器之间、主工作区与底部多轨时间轴之间新增平滑拖拽分隔条（支持双击恢复默认比例），原生 HDR 视频渲染区自动随动缩放，并自动通过 `localStorage` 持久化保存用户习惯的布局尺寸。
+
+---
+
 ## [1.7.3] - 2026-11-26
 
 ### English

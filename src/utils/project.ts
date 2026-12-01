@@ -37,6 +37,7 @@ export function serializeProject(
     draft_out: tab.draftOut,
     smart_cut: tab.smartCut,
     audio_tracks: tab.audioTracks.map((a) => ({
+      id: a.id,
       source_kind: a.source_kind,
       audio_index: a.audio_index,
       file_path: a.file_path,
@@ -45,11 +46,18 @@ export function serializeProject(
       language: a.language,
       enabled: a.enabled,
       is_default: a.is_default,
+      offset_sec: a.offset_sec || 0,
+      trim_start: a.trim_start || 0,
+      trim_end: a.trim_end ?? null,
+      sync_with_video: a.sync_with_video !== false,
+      cut_ranges: (a.cut_ranges || []).map((r) => ({ id: r.id, start: r.start, end: r.end })),
     })),
     mixed_tracks: tab.mixedTracks.map((m) => ({
       ...m,
       source_audio_indices: [...m.source_audio_indices],
       gains_db: { ...m.gains_db },
+      source_track_ids: m.source_track_ids ? [...m.source_track_ids] : undefined,
+      gains_by_id: m.gains_by_id ? { ...m.gains_by_id } : undefined,
     })),
     subtitle_tracks: tab.subtitleTracks.map((s) => ({
       source_kind: s.source_kind,

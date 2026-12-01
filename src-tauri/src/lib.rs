@@ -21,7 +21,7 @@ use media_probe::{
     probe_external_audio, probe_external_subtitle, probe_keyframes_near, probe_media,
     ExternalAudioInfo, ExternalSubtitleInfo, MediaInfo,
 };
-use mpv_player::MpvPlayer;
+use mpv_player::{MpvPlayer, PreviewMixSource};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
@@ -148,6 +148,20 @@ async fn player_frame_step(state: State<'_, AppState>, forward: bool) -> Result<
 #[tauri::command]
 async fn player_set_audio_track(state: State<'_, AppState>, aid: i64) -> Result<(), String> {
     state.player.set_audio_track(aid)
+}
+
+#[tauri::command]
+async fn player_set_audio_delay(state: State<'_, AppState>, seconds: f64) -> Result<(), String> {
+    state.player.set_audio_delay(seconds)
+}
+
+#[tauri::command]
+async fn player_set_audio_mix(
+    state: State<'_, AppState>,
+    sources: Vec<PreviewMixSource>,
+    normalize: bool,
+) -> Result<(), String> {
+    state.player.set_audio_mix(&sources, normalize)
 }
 
 #[tauri::command]
@@ -374,6 +388,8 @@ pub fn run() {
             player_seek_relative,
             player_frame_step,
             player_set_audio_track,
+            player_set_audio_delay,
+            player_set_audio_mix,
             player_set_subtitle_track,
             player_add_subtitle_file,
             player_remove_subtitle_track,

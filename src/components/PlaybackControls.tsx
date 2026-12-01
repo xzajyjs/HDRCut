@@ -17,6 +17,7 @@ import {
 import type {
   EditableAudioTrack,
   EditableSubtitleTrack,
+  MixedAudioTrackConfig,
   PlayerStateEvent,
 } from '../types/media';
 import { formatTimecode } from '../utils/timecode';
@@ -31,6 +32,8 @@ interface PlaybackControlsProps {
   draftIn: number | null;
   draftOut: number | null;
   audioTracks: EditableAudioTrack[];
+  mixedTracks?: MixedAudioTrackConfig[];
+  activePreviewMixId?: string | null;
   subtitleTracks: EditableSubtitleTrack[];
   onTogglePause: () => void;
   onSeek: (seconds: number, exact: boolean) => void;
@@ -41,6 +44,7 @@ interface PlaybackControlsProps {
   onSetSpeed: (speed: number) => void;
   onToggleHdr: () => void;
   onSelectPreviewAudio: (aid: number) => void;
+  onSelectPreviewMix?: (mix: MixedAudioTrackConfig) => void;
   onSelectPreviewSubtitle: (sid: number) => void;
   onMarkIn: () => void;
   onMarkOut: () => void;
@@ -78,6 +82,8 @@ export const PlaybackControls: React.FC<PlaybackControlsProps> = ({
   draftIn,
   draftOut,
   audioTracks,
+  mixedTracks = [],
+  activePreviewMixId = null,
   subtitleTracks,
   onTogglePause,
   onSeek,
@@ -88,6 +94,7 @@ export const PlaybackControls: React.FC<PlaybackControlsProps> = ({
   onSetSpeed,
   onToggleHdr,
   onSelectPreviewAudio,
+  onSelectPreviewMix,
   onSelectPreviewSubtitle,
   onMarkIn,
   onMarkOut,
@@ -380,21 +387,39 @@ export const PlaybackControls: React.FC<PlaybackControlsProps> = ({
         )}
       </div>
 
-      {/* Right: Preview Audio Switcher, Subtitle Switcher, HDR Toggle, Speed, Volume */}
+      {/* Right: Preview Audio Switcher (including Mixed Tracks), Subtitle Switcher, HDR Toggle, Speed, Volume */}
       <div className="flex items-center gap-1.5 min-w-0 shrink">
-        {audioTracks.length > 1 && (
+        {(audioTracks.length > 1 || mixedTracks.length > 0) && (
           <div className="relative flex items-center bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] rounded-md h-7 min-w-0 shrink transition-colors">
-            <Headphones className="w-3 h-3 text-cyan-400 shrink-0 ml-2 pointer-events-none" />
+            <Headphones
+              className={`w-3 h-3 shrink-0 ml-2 pointer-events-none ${
+                activePreviewMixId ? 'text-violet-400' : 'text-cyan-400'
+              }`}
+            />
             <select
               disabled={disabled}
-              value={playerState.aid}
-              onChange={(e) => onSelectPreviewAudio(Number(e.target.value))}
-              className="appearance-none bg-transparent h-full pl-1.5 pr-6 text-[11px] font-medium text-zinc-200 outline-none max-w-[100px] 2xl:max-w-[132px] truncate cursor-pointer disabled:opacity-35"
+              value={activePreviewMixId ? `mix:${activePreviewMixId}` : `aid:${playerState.aid}`}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val.startsWith('mix:')) {
+                  const mid = val.slice(4);
+                  const found = mixedTracks.find((m) => m.id === mid);
+                  if (found && onSelectPreviewMix) onSelectPreviewMix(found);
+                } else {
+                  onSelectPreviewAudio(Number(val.slice(4)));
+                }
+              }}
+              className="appearance-none bg-transparent h-full pl-1.5 pr-6 text-[11px] font-medium text-zinc-200 outline-none max-w-[110px] 2xl:max-w-[144px] truncate cursor-pointer disabled:opacity-35"
               title={t('play.switchAudioTitle')}
             >
-              {audioTracks.map((t) => (
-                <option key={t.mpv_aid} value={t.mpv_aid} className="bg-[#111520] text-zinc-100">
-                  #{t.mpv_aid} {t.title || t.codec_name}
+              {audioTracks.map((tr, i) => (
+                <option key={tr.id} value={`aid:${tr.mpv_aid}`} className="bg-[#111520] text-zinc-100">
+                  #{i + 1} {tr.title || tr.codec_name}
+                </option>
+              ))}
+              {mixedTracks.map((m, i) => (
+                <option key={m.id} value={`mix:${m.id}`} className="bg-[#111520] text-violet-200">
+                  🎚 M{i + 1} {m.title}
                 </option>
               ))}
             </select>

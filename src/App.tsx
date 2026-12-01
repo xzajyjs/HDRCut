@@ -16,6 +16,7 @@ import type {
   HDRCutProjectFile,
   MediaInfo,
   MissingMediaItem,
+  MixedAudioTrackConfig,
   PlayerStateEvent,
   TabSession,
   ToolStatus,
@@ -36,7 +37,11 @@ import { VideoViewport } from './components/VideoViewport';
 import { PlaybackControls } from './components/PlaybackControls';
 import { Timeline } from './components/Timeline';
 import { CutListPanel } from './components/CutListPanel';
-import { AudioTrackPanel } from './components/AudioTrackPanel';
+import {
+  AudioTrackPanel,
+  resolveMixGainDb,
+  resolveMixSourceIds,
+} from './components/AudioTrackPanel';
 import { SubtitlePanel } from './components/SubtitlePanel';
 import { ExportProgressBar } from './components/ExportProgressBar';
 import { MediaDetailsModal } from './components/MediaDetailsModal';
@@ -74,6 +79,7 @@ function createEmptyTab(defaultOutputDir = ''): TabSession {
     audioTracks: [],
     mixedTracks: [],
     subtitleTracks: [],
+    activePreviewMixId: null,
     outputDir: defaultOutputDir,
     exportFormat: 'mkv',
   };
@@ -137,9 +143,58 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '1.7.3';
+const APP_VERSION = '1.8.0';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
+const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
+const DEFAULT_INSPECTOR_WIDTH = 385;
+const DEFAULT_TIMELINE_HEIGHT = 216;
 const MAX_HISTORY_STEPS = 80;
+
+interface LayoutPrefs {
+  inspectorWidth: number;
+  timelineHeight: number;
+}
+
+function clampInspectorWidth(w: number, winW = typeof window !== 'undefined' ? window.innerWidth : 1380): number {
+  const maxAllowed = Math.max(300, Math.min(640, winW - 420));
+  return Math.round(Math.min(maxAllowed, Math.max(280, w)));
+}
+
+function clampTimelineHeight(h: number, winH = typeof window !== 'undefined' ? window.innerHeight : 880): number {
+  const maxAllowed = Math.max(180, Math.min(500, Math.floor(winH * 0.56)));
+  return Math.round(Math.min(maxAllowed, Math.max(132, h)));
+}
+
+function loadLayoutPrefs(): LayoutPrefs {
+  try {
+    const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LayoutPrefs>;
+      return {
+        inspectorWidth: clampInspectorWidth(
+          typeof parsed.inspectorWidth === 'number' ? parsed.inspectorWidth : DEFAULT_INSPECTOR_WIDTH
+        ),
+        timelineHeight: clampTimelineHeight(
+          typeof parsed.timelineHeight === 'number' ? parsed.timelineHeight : DEFAULT_TIMELINE_HEIGHT
+        ),
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    inspectorWidth: clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH),
+    timelineHeight: clampTimelineHeight(DEFAULT_TIMELINE_HEIGHT),
+  };
+}
+
+function saveLayoutPrefs(prefs: LayoutPrefs): void {
+  try {
+    window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface WorkspaceSnapshot {
   tabs: TabSession[];
@@ -154,11 +209,16 @@ function cloneTabsForHistory(list: TabSession[]): TabSession[] {
     isAnalyzing: false,
     playerState: { ...tab.playerState },
     ranges: tab.ranges.map((r) => ({ ...r })),
-    audioTracks: tab.audioTracks.map((a) => ({ ...a })),
+    audioTracks: tab.audioTracks.map((a) => ({
+      ...a,
+      cut_ranges: a.cut_ranges ? a.cut_ranges.map((r) => ({ ...r })) : undefined,
+    })),
     mixedTracks: tab.mixedTracks.map((m) => ({
       ...m,
       source_audio_indices: [...m.source_audio_indices],
       gains_db: { ...m.gains_db },
+      source_track_ids: m.source_track_ids ? [...m.source_track_ids] : undefined,
+      gains_by_id: m.gains_by_id ? { ...m.gains_by_id } : undefined,
     })),
     subtitleTracks: tab.subtitleTracks.map((s) => ({ ...s })),
   }));
@@ -205,6 +265,81 @@ export function App() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [skimmingEnabled, setSkimmingEnabled] = useState(false);
+
+  // Resizable workspace panel dimensions (persisted automatically in localStorage)
+  const [layoutPrefs, setLayoutPrefs] = useState<LayoutPrefs>(loadLayoutPrefs);
+  const [activeSplitter, setActiveSplitter] = useState<'inspector' | 'timeline' | null>(null);
+  const layoutPrefsRef = useRef(layoutPrefs);
+  layoutPrefsRef.current = layoutPrefs;
+
+  useEffect(() => {
+    const onResize = () => {
+      setLayoutPrefs((prev) => ({
+        inspectorWidth: clampInspectorWidth(prev.inspectorWidth),
+        timelineHeight: clampTimelineHeight(prev.timelineHeight),
+      }));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const startResizeInspector = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = layoutPrefsRef.current.inspectorWidth;
+    setActiveSplitter('inspector');
+
+    const onMove = (ev: PointerEvent) => {
+      const nextWidth = clampInspectorWidth(startWidth + (startX - ev.clientX));
+      setLayoutPrefs((prev) => ({ ...prev, inspectorWidth: nextWidth }));
+    };
+    const onUp = () => {
+      setActiveSplitter(null);
+      saveLayoutPrefs(layoutPrefsRef.current);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }, []);
+
+  const startResizeTimeline = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startHeight = layoutPrefsRef.current.timelineHeight;
+    setActiveSplitter('timeline');
+
+    const onMove = (ev: PointerEvent) => {
+      const nextHeight = clampTimelineHeight(startHeight + (startY - ev.clientY));
+      setLayoutPrefs((prev) => ({ ...prev, timelineHeight: nextHeight }));
+    };
+    const onUp = () => {
+      setActiveSplitter(null);
+      saveLayoutPrefs(layoutPrefsRef.current);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }, []);
+
+  const resetInspectorWidth = useCallback(() => {
+    const next = {
+      ...layoutPrefsRef.current,
+      inspectorWidth: clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH),
+    };
+    setLayoutPrefs(next);
+    saveLayoutPrefs(next);
+  }, []);
+
+  const resetTimelineHeight = useCallback(() => {
+    const next = {
+      ...layoutPrefsRef.current,
+      timelineHeight: clampTimelineHeight(DEFAULT_TIMELINE_HEIGHT),
+    };
+    setLayoutPrefs(next);
+    saveLayoutPrefs(next);
+  }, []);
 
   // Auto-update state (background check on startup + manual check + full self-update)
   const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(loadAutoUpdatePref);
@@ -528,8 +663,40 @@ export function App() {
         }));
       }
 
-      // Restore tab's playback settings (audio track, subtitle track, sub delay, speed, volume, HDR)
-      await invoke('player_set_audio_track', { aid: restoredAid }).catch(() => {});
+      // Restore tab's playback settings (audio track or active live mix, audio delay, subtitle track, sub delay, speed, volume, HDR)
+      const hydratedAudio = tab.audioTracks.map((a) =>
+        newAidMap.has(a.id) ? { ...a, mpv_aid: newAidMap.get(a.id)! } : a
+      );
+      const activeMix = tab.activePreviewMixId
+        ? tab.mixedTracks.find((m) => m.id === tab.activePreviewMixId)
+        : null;
+      if (activeMix) {
+        const srcIds = resolveMixSourceIds(activeMix, hydratedAudio);
+        const sources = srcIds
+          .map((id) => hydratedAudio.find((tr) => tr.id === id))
+          .filter((tr): tr is EditableAudioTrack => Boolean(tr && tr.mpv_aid > 0))
+          .map((tr) => ({
+            mpv_aid: tr.mpv_aid,
+            gain_db: resolveMixGainDb(activeMix, tr),
+            offset_sec: tr.offset_sec || 0,
+          }));
+        if (sources.length >= 2) {
+          await invoke('player_set_audio_mix', {
+            sources,
+            normalize: activeMix.normalize,
+          }).catch(() => {});
+        } else {
+          await invoke('player_set_audio_track', { aid: restoredAid }).catch(() => {});
+          await invoke('player_set_audio_delay', {
+            seconds: activeAudioTrack?.offset_sec ?? 0,
+          }).catch(() => {});
+        }
+      } else {
+        await invoke('player_set_audio_track', { aid: restoredAid }).catch(() => {});
+        await invoke('player_set_audio_delay', {
+          seconds: activeAudioTrack?.offset_sec ?? 0,
+        }).catch(() => {});
+      }
       await invoke('player_set_subtitle_track', { sid: restoredSid }).catch(() => {});
       await invoke('player_set_sub_delay', { seconds: activeSubTrack?.delay_sec ?? 0 }).catch(
         () => {}
@@ -607,8 +774,50 @@ export function App() {
       if (needsFullPlayerResync(prevActive, nextActive)) {
         await syncPlayerToTab(nextActive);
       } else if (nextActive?.media) {
-        if (prevActive && nextActive.playerState.aid !== prevActive.playerState.aid) {
-          invoke('player_set_audio_track', { aid: nextActive.playerState.aid }).catch(() => {});
+        if (nextActive.activePreviewMixId) {
+          const activeMix = nextActive.mixedTracks.find(
+            (m) => m.id === nextActive.activePreviewMixId
+          );
+          if (activeMix) {
+            const srcIds = resolveMixSourceIds(activeMix, nextActive.audioTracks);
+            const sources = srcIds
+              .map((id) => nextActive.audioTracks.find((tr) => tr.id === id))
+              .filter((tr): tr is EditableAudioTrack => Boolean(tr && tr.mpv_aid > 0))
+              .map((tr) => ({
+                mpv_aid: tr.mpv_aid,
+                gain_db: resolveMixGainDb(activeMix, tr),
+                offset_sec: tr.offset_sec || 0,
+              }));
+            if (sources.length >= 2) {
+              invoke('player_set_audio_mix', {
+                sources,
+                normalize: activeMix.normalize,
+              }).catch(() => {});
+            }
+          }
+        } else {
+          if (
+            prevActive &&
+            (nextActive.playerState.aid !== prevActive.playerState.aid ||
+              prevActive.activePreviewMixId)
+          ) {
+            invoke('player_set_audio_track', { aid: nextActive.playerState.aid }).catch(() => {});
+          }
+          const nextAudio = nextActive.audioTracks.find(
+            (a) => a.mpv_aid === nextActive.playerState.aid
+          );
+          const prevAudio = prevActive?.audioTracks.find(
+            (a) => a.mpv_aid === prevActive.playerState.aid
+          );
+          if (
+            (nextAudio?.offset_sec ?? 0) !== (prevAudio?.offset_sec ?? 0) ||
+            nextActive.playerState.aid !== prevActive?.playerState.aid ||
+            Boolean(prevActive?.activePreviewMixId)
+          ) {
+            invoke('player_set_audio_delay', { seconds: nextAudio?.offset_sec ?? 0 }).catch(
+              () => {}
+            );
+          }
         }
         if (prevActive && nextActive.playerState.sid !== prevActive.playerState.sid) {
           invoke('player_set_subtitle_track', { sid: nextActive.playerState.sid }).catch(() => {});
@@ -774,6 +983,12 @@ export function App() {
                     original_title: raw.title || '',
                     enabled: sa.enabled,
                     is_default: sa.is_default,
+                    source_duration: info.duration,
+                    offset_sec: typeof sa.offset_sec === 'number' ? sa.offset_sec : 0,
+                    trim_start: typeof sa.trim_start === 'number' ? sa.trim_start : 0,
+                    trim_end: typeof sa.trim_end === 'number' ? sa.trim_end : null,
+                    sync_with_video: sa.sync_with_video !== false,
+                    cut_ranges: Array.isArray(sa.cut_ranges) ? sa.cut_ranges : [],
                   });
                 } else if (sa.source_kind === 'external' && sa.file_path) {
                   try {
@@ -781,7 +996,7 @@ export function App() {
                       filePath: sa.file_path,
                     });
                     rebuiltAudio.push({
-                      id: `ext_a_${Date.now()}_${tabIdx}_${ai}`,
+                      id: sa.id || `ext_a_${Date.now()}_${tabIdx}_${ai}`,
                       source_kind: 'external',
                       audio_index: -1,
                       file_path: extInfo.file_path,
@@ -795,6 +1010,12 @@ export function App() {
                       original_title: extInfo.title || extInfo.file_name,
                       enabled: sa.enabled,
                       is_default: sa.is_default,
+                      source_duration: extInfo.duration || info.duration,
+                      offset_sec: typeof sa.offset_sec === 'number' ? sa.offset_sec : 0,
+                      trim_start: typeof sa.trim_start === 'number' ? sa.trim_start : 0,
+                      trim_end: typeof sa.trim_end === 'number' ? sa.trim_end : null,
+                      sync_with_video: sa.sync_with_video !== false,
+                      cut_ranges: Array.isArray(sa.cut_ranges) ? sa.cut_ranges : [],
                     });
                   } catch {
                     // Skip unreadable external audio file
@@ -817,6 +1038,12 @@ export function App() {
                   original_title: tr.title || '',
                   enabled: true,
                   is_default: tr.is_default || i === 0,
+                  source_duration: info.duration,
+                  offset_sec: 0,
+                  trim_start: 0,
+                  trim_end: null,
+                  sync_with_video: true,
+                  cut_ranges: [],
                 });
               });
             }
@@ -1310,6 +1537,12 @@ export function App() {
           original_title: t.title || '',
           enabled: true,
           is_default: t.is_default || i === 0,
+          source_duration: info.duration,
+          offset_sec: 0,
+          trim_start: 0,
+          trim_end: null,
+          sync_with_video: true,
+          cut_ranges: [],
         }));
 
         const editableSubs: EditableSubtitleTrack[] = info.subtitle_tracks.map((s, i) => ({
@@ -1351,6 +1584,7 @@ export function App() {
           audioTracks: editableAudio,
           mixedTracks: [],
           subtitleTracks: editableSubs,
+          activePreviewMixId: null,
           outputDir: prev.outputDir || getDirName(info.file_path),
         }));
 
@@ -1786,15 +2020,66 @@ export function App() {
     invoke('player_set_hdr', { enabled: next }).catch(() => {});
   }, [playerState.hdr_passthrough, updateActiveTab]);
 
+  const applyMixToPlayer = useCallback(
+    (mix: MixedAudioTrackConfig, trackList: EditableAudioTrack[]) => {
+      const srcIds = resolveMixSourceIds(mix, trackList);
+      const sources = srcIds
+        .map((id) => trackList.find((tr) => tr.id === id))
+        .filter((tr): tr is EditableAudioTrack => Boolean(tr && tr.mpv_aid > 0))
+        .map((tr) => ({
+          mpv_aid: tr.mpv_aid,
+          gain_db: resolveMixGainDb(mix, tr),
+          offset_sec: tr.offset_sec || 0,
+        }));
+      if (sources.length >= 2) {
+        invoke('player_set_audio_mix', {
+          sources,
+          normalize: mix.normalize,
+        }).catch(() => {});
+      }
+    },
+    []
+  );
+
   const handleSelectPreviewAudio = useCallback(
     (aid: number) => {
+      const target = activeTab.audioTracks.find((tr) => tr.mpv_aid === aid);
       updateActiveTab((prev) => ({
         ...prev,
+        activePreviewMixId: null,
         playerState: { ...prev.playerState, aid },
       }));
-      invoke('player_set_audio_track', { aid }).catch(() => {});
+      invoke('player_set_audio_track', { aid })
+        .then(() =>
+          invoke('player_set_audio_delay', { seconds: target?.offset_sec ?? 0 }).catch(() => {})
+        )
+        .catch(() => {});
     },
-    [updateActiveTab]
+    [activeTab.audioTracks, updateActiveTab]
+  );
+
+  const handlePreviewMixedTrack = useCallback(
+    (mix: MixedAudioTrackConfig) => {
+      updateActiveTab((prev) => ({
+        ...prev,
+        activePreviewMixId: mix.id,
+      }));
+      applyMixToPlayer(mix, activeTab.audioTracks);
+    },
+    [activeTab.audioTracks, applyMixToPlayer, updateActiveTab]
+  );
+
+  const handleLivePreviewMixDraft = useCallback(
+    (draftMix: MixedAudioTrackConfig) => {
+      if (draftMix.id && draftMix.id !== '__draft_mix__') {
+        updateActiveTab((prev) => ({
+          ...prev,
+          activePreviewMixId: draftMix.id,
+        }));
+      }
+      applyMixToPlayer(draftMix, activeTab.audioTracks);
+    },
+    [activeTab.audioTracks, applyMixToPlayer, updateActiveTab]
   );
 
   const handleSelectPreviewSubtitle = useCallback(
@@ -1944,6 +2229,131 @@ export function App() {
     [recordHistory, updateActiveTab]
   );
 
+  const handleUpdateAudioTrackTimeline = useCallback(
+    (id: string, patch: Partial<EditableAudioTrack>, isLiveDrag = false) => {
+      const hasKeys = Object.keys(patch).length > 0;
+      if (!isLiveDrag && hasKeys) {
+        recordHistory(`audio-tl-${id}`);
+      } else if (!isLiveDrag && !hasKeys) {
+        // Pointer-down snapshot before drag starts
+        recordHistory();
+        return;
+      }
+
+      const nextTracks = activeTab.audioTracks.map((tr) =>
+        tr.id === id ? { ...tr, ...patch } : tr
+      );
+      updateActiveTab((prev) => ({
+        ...prev,
+        audioTracks: prev.audioTracks.map((tr) => (tr.id === id ? { ...tr, ...patch } : tr)),
+      }));
+
+      // Live audio-delay / live mix refresh when dragging an audio track's offset
+      if (patch.offset_sec !== undefined) {
+        if (activeTab.activePreviewMixId) {
+          const activeMix = activeTab.mixedTracks.find(
+            (m) => m.id === activeTab.activePreviewMixId
+          );
+          if (activeMix && resolveMixSourceIds(activeMix, nextTracks).includes(id)) {
+            applyMixToPlayer(activeMix, nextTracks);
+          }
+        } else {
+          const target = nextTracks.find((tr) => tr.id === id);
+          if (target && target.mpv_aid === playerState.aid) {
+            invoke('player_set_audio_delay', { seconds: patch.offset_sec }).catch(() => {});
+          }
+        }
+      }
+    },
+    [
+      activeTab.audioTracks,
+      activeTab.activePreviewMixId,
+      activeTab.mixedTracks,
+      playerState.aid,
+      applyMixToPlayer,
+      recordHistory,
+      updateActiveTab,
+    ]
+  );
+
+  const handleResetAudioTrackTimeline = useCallback(
+    (id: string) => {
+      recordHistory();
+      const resetPatch: Partial<EditableAudioTrack> = {
+        offset_sec: 0,
+        trim_start: 0,
+        trim_end: null,
+        sync_with_video: true,
+        cut_ranges: [],
+      };
+      const nextTracks = activeTab.audioTracks.map((tr) =>
+        tr.id === id ? { ...tr, ...resetPatch } : tr
+      );
+      updateActiveTab((prev) => ({
+        ...prev,
+        audioTracks: prev.audioTracks.map((tr) =>
+          tr.id === id ? { ...tr, ...resetPatch } : tr
+        ),
+      }));
+      if (activeTab.activePreviewMixId) {
+        const activeMix = activeTab.mixedTracks.find((m) => m.id === activeTab.activePreviewMixId);
+        if (activeMix && resolveMixSourceIds(activeMix, nextTracks).includes(id)) {
+          applyMixToPlayer(activeMix, nextTracks);
+        }
+      } else {
+        const target = nextTracks.find((tr) => tr.id === id);
+        if (target && target.mpv_aid === playerState.aid) {
+          invoke('player_set_audio_delay', { seconds: 0 }).catch(() => {});
+        }
+      }
+    },
+    [
+      activeTab.audioTracks,
+      activeTab.activePreviewMixId,
+      activeTab.mixedTracks,
+      playerState.aid,
+      applyMixToPlayer,
+      recordHistory,
+      updateActiveTab,
+    ]
+  );
+
+  const handleCutAudioTrackRange = useCallback(
+    (id: string, start: number, end: number) => {
+      if (end <= start + 0.05) return;
+      recordHistory();
+      const newCut: CutRange = {
+        id: `acut_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        start,
+        end,
+      };
+      updateActiveTab((prev) => ({
+        ...prev,
+        draftIn: null,
+        draftOut: null,
+        audioTracks: prev.audioTracks.map((tr) =>
+          tr.id === id ? { ...tr, cut_ranges: [...(tr.cut_ranges || []), newCut] } : tr
+        ),
+      }));
+    },
+    [recordHistory, updateActiveTab]
+  );
+
+  const handleRemoveAudioTrackCut = useCallback(
+    (id: string, cutId: string) => {
+      recordHistory();
+      updateActiveTab((prev) => ({
+        ...prev,
+        audioTracks: prev.audioTracks.map((tr) =>
+          tr.id === id
+            ? { ...tr, cut_ranges: (tr.cut_ranges || []).filter((c) => c.id !== cutId) }
+            : tr
+        ),
+      }));
+    },
+    [recordHistory, updateActiveTab]
+  );
+
   const handleMoveAudioTrack = useCallback(
     (index: number, direction: -1 | 1) => {
       const target = index + direction;
@@ -1980,24 +2390,41 @@ export function App() {
       const remaining = activeTab.audioTracks.filter((tr) => tr.id !== id);
       const removedInternalIdx =
         target.source_kind === 'internal' ? target.audio_index : null;
+      const mixUsesRemoved = (m: MixedAudioTrackConfig) => {
+        if (m.source_track_ids && m.source_track_ids.includes(id)) return true;
+        if (removedInternalIdx !== null && m.source_audio_indices.includes(removedInternalIdx)) {
+          return true;
+        }
+        return false;
+      };
+      const activeMixRemoved = Boolean(
+        activeTab.activePreviewMixId &&
+          activeTab.mixedTracks.some(
+            (m) => m.id === activeTab.activePreviewMixId && mixUsesRemoved(m)
+          )
+      );
       updateActiveTab((prev) => ({
         ...prev,
+        activePreviewMixId: activeMixRemoved ? null : prev.activePreviewMixId,
         audioTracks: prev.audioTracks.filter((tr) => tr.id !== id),
-        mixedTracks:
-          removedInternalIdx === null
-            ? prev.mixedTracks
-            : prev.mixedTracks.filter(
-                (m) => !m.source_audio_indices.includes(removedInternalIdx)
-              ),
+        mixedTracks: prev.mixedTracks.filter((m) => !mixUsesRemoved(m)),
       }));
       if (target.source_kind === 'external' && target.mpv_aid > 0) {
         invoke('player_remove_audio_track', { aid: target.mpv_aid }).catch(() => {});
       }
-      if (target.mpv_aid === playerState.aid && remaining.length > 0) {
+      if ((target.mpv_aid === playerState.aid || activeMixRemoved) && remaining.length > 0) {
         handleSelectPreviewAudio(remaining[0].mpv_aid);
       }
     },
-    [activeTab.audioTracks, playerState.aid, recordHistory, updateActiveTab, handleSelectPreviewAudio]
+    [
+      activeTab.audioTracks,
+      activeTab.activePreviewMixId,
+      activeTab.mixedTracks,
+      playerState.aid,
+      recordHistory,
+      updateActiveTab,
+      handleSelectPreviewAudio,
+    ]
   );
 
   const handleDeleteCheckedAudioTracks = useCallback(() => {
@@ -2009,25 +2436,40 @@ export function App() {
       toRemove.filter((tr) => tr.source_kind === 'internal').map((tr) => tr.audio_index)
     );
     const remaining = activeTab.audioTracks.filter((tr) => !removedIds.has(tr.id));
+    const mixUsesRemoved = (m: MixedAudioTrackConfig) => {
+      if (m.source_track_ids && m.source_track_ids.some((sid) => removedIds.has(sid))) return true;
+      if (m.source_audio_indices.some((idx) => removedInternalIndices.has(idx))) return true;
+      return false;
+    };
+    const activeMixRemoved = Boolean(
+      activeTab.activePreviewMixId &&
+        activeTab.mixedTracks.some(
+          (m) => m.id === activeTab.activePreviewMixId && mixUsesRemoved(m)
+        )
+    );
     updateActiveTab((prev) => ({
       ...prev,
+      activePreviewMixId: activeMixRemoved ? null : prev.activePreviewMixId,
       audioTracks: prev.audioTracks.filter((tr) => !removedIds.has(tr.id)),
-      mixedTracks:
-        removedInternalIndices.size === 0
-          ? prev.mixedTracks
-          : prev.mixedTracks.filter(
-              (m) => !m.source_audio_indices.some((idx) => removedInternalIndices.has(idx))
-            ),
+      mixedTracks: prev.mixedTracks.filter((m) => !mixUsesRemoved(m)),
     }));
     for (const tr of toRemove) {
       if (tr.source_kind === 'external' && tr.mpv_aid > 0) {
         invoke('player_remove_audio_track', { aid: tr.mpv_aid }).catch(() => {});
       }
     }
-    if (toRemove.some((tr) => tr.mpv_aid === playerState.aid) && remaining.length > 0) {
+    if ((toRemove.some((tr) => tr.mpv_aid === playerState.aid) || activeMixRemoved) && remaining.length > 0) {
       handleSelectPreviewAudio(remaining[0].mpv_aid);
     }
-  }, [activeTab.audioTracks, playerState.aid, recordHistory, updateActiveTab, handleSelectPreviewAudio]);
+  }, [
+    activeTab.audioTracks,
+    activeTab.activePreviewMixId,
+    activeTab.mixedTracks,
+    playerState.aid,
+    recordHistory,
+    updateActiveTab,
+    handleSelectPreviewAudio,
+  ]);
 
   const handleSetDefaultAudioTrack = useCallback(
     (kind: 'original' | 'mixed', id: string) => {
@@ -2083,10 +2525,17 @@ export function App() {
         original_title: info.title || info.file_name,
         enabled: true,
         is_default: false,
+        source_duration: info.duration || duration,
+        offset_sec: 0,
+        trim_start: 0,
+        trim_end: null,
+        sync_with_video: true,
+        cut_ranges: [],
       };
       recordHistory();
       updateActiveTab((prev) => ({
         ...prev,
+        activePreviewMixId: null,
         audioTracks: [...prev.audioTracks, newTrack],
         playerState: { ...prev.playerState, aid: assignedAid },
       }));
@@ -2867,6 +3316,13 @@ export function App() {
             title: t.title.trim() || `音轨 ${t.audio_index + 1}`,
             language: t.language.trim() || null,
             is_default: t.is_default,
+            offset_sec: caps.supportsAudioEdit ? t.offset_sec || 0 : 0,
+            trim_start: caps.supportsAudioEdit ? t.trim_start || 0 : 0,
+            trim_end: caps.supportsAudioEdit ? t.trim_end ?? null : null,
+            sync_with_video: caps.supportsAudioEdit ? t.sync_with_video !== false : true,
+            cut_ranges: caps.supportsAudioEdit
+              ? (t.cut_ranges || []).map((c) => ({ start: c.start, end: c.end }))
+              : [],
           })),
         external_audio_tracks: caps.supportsAudioEdit
           ? activeTab.audioTracks
@@ -2876,19 +3332,42 @@ export function App() {
                 title: t.title.trim() || '外部音轨',
                 language: t.language.trim() || null,
                 is_default: t.is_default,
+                offset_sec: t.offset_sec || 0,
+                trim_start: t.trim_start || 0,
+                trim_end: t.trim_end ?? null,
+                sync_with_video: t.sync_with_video !== false,
+                cut_ranges: (t.cut_ranges || []).map((c) => ({ start: c.start, end: c.end })),
               }))
           : [],
         mixed_audio_tracks: caps.supportsAudioEdit
           ? activeTab.mixedTracks
-              .filter((m) => m.enabled && m.source_audio_indices.length >= 2)
-              .map((m) => ({
-                source_audio_indices: m.source_audio_indices,
-                gains_db: m.source_audio_indices.map((idx) => m.gains_db[idx] ?? 0),
-                title: m.title.trim() || '混合音轨',
-                codec: m.codec,
-                normalize: m.normalize,
-                is_default: m.is_default,
-              }))
+              .filter((m) => m.enabled && resolveMixSourceIds(m, activeTab.audioTracks).length >= 2)
+              .map((m) => {
+                const srcIds = resolveMixSourceIds(m, activeTab.audioTracks);
+                const sources = srcIds
+                  .map((sid) => activeTab.audioTracks.find((tr) => tr.id === sid))
+                  .filter((tr): tr is EditableAudioTrack => Boolean(tr))
+                  .map((tr) => ({
+                    source_kind: tr.source_kind,
+                    audio_index: tr.source_kind === 'internal' ? tr.audio_index : null,
+                    file_path: tr.source_kind === 'external' ? tr.file_path ?? null : null,
+                    gain_db: resolveMixGainDb(m, tr),
+                    offset_sec: tr.offset_sec || 0,
+                    trim_start: tr.trim_start || 0,
+                    trim_end: tr.trim_end ?? null,
+                    sync_with_video: tr.sync_with_video !== false,
+                    cut_ranges: (tr.cut_ranges || []).map((c) => ({ start: c.start, end: c.end })),
+                  }));
+                return {
+                  source_audio_indices: m.source_audio_indices,
+                  gains_db: m.source_audio_indices.map((idx) => m.gains_db[idx] ?? 0),
+                  sources,
+                  title: m.title.trim() || '混合音轨',
+                  codec: m.codec,
+                  normalize: m.normalize,
+                  is_default: m.is_default,
+                };
+              })
           : [],
         keep_subtitles: enabledSubtitles.length > 0,
         subtitle_codecs: media.subtitle_tracks.map((s) => s.codec_name),
@@ -2987,6 +3466,13 @@ export function App() {
             title: tr.title.trim() || `音轨 ${tr.audio_index + 1}`,
             language: tr.language.trim() || null,
             is_default: tr.is_default,
+            offset_sec: caps.supportsAudioEdit ? tr.offset_sec || 0 : 0,
+            trim_start: caps.supportsAudioEdit ? tr.trim_start || 0 : 0,
+            trim_end: caps.supportsAudioEdit ? tr.trim_end ?? null : null,
+            sync_with_video: caps.supportsAudioEdit ? tr.sync_with_video !== false : true,
+            cut_ranges: caps.supportsAudioEdit
+              ? (tr.cut_ranges || []).map((c) => ({ start: c.start, end: c.end }))
+              : [],
           })),
         external_audio_tracks: caps.supportsAudioEdit
           ? activeTab.audioTracks
@@ -2996,19 +3482,42 @@ export function App() {
                 title: tr.title.trim() || '外部音轨',
                 language: tr.language.trim() || null,
                 is_default: tr.is_default,
+                offset_sec: tr.offset_sec || 0,
+                trim_start: tr.trim_start || 0,
+                trim_end: tr.trim_end ?? null,
+                sync_with_video: tr.sync_with_video !== false,
+                cut_ranges: (tr.cut_ranges || []).map((c) => ({ start: c.start, end: c.end })),
               }))
           : [],
         mixed_audio_tracks: caps.supportsAudioEdit
           ? activeTab.mixedTracks
-              .filter((m) => m.enabled && m.source_audio_indices.length >= 2)
-              .map((m) => ({
-                source_audio_indices: m.source_audio_indices,
-                gains_db: m.source_audio_indices.map((idx) => m.gains_db[idx] ?? 0),
-                title: m.title.trim() || '混合音轨',
-                codec: m.codec,
-                normalize: m.normalize,
-                is_default: m.is_default,
-              }))
+              .filter((m) => m.enabled && resolveMixSourceIds(m, activeTab.audioTracks).length >= 2)
+              .map((m) => {
+                const srcIds = resolveMixSourceIds(m, activeTab.audioTracks);
+                const sources = srcIds
+                  .map((sid) => activeTab.audioTracks.find((tr) => tr.id === sid))
+                  .filter((tr): tr is EditableAudioTrack => Boolean(tr))
+                  .map((tr) => ({
+                    source_kind: tr.source_kind,
+                    audio_index: tr.source_kind === 'internal' ? tr.audio_index : null,
+                    file_path: tr.source_kind === 'external' ? tr.file_path ?? null : null,
+                    gain_db: resolveMixGainDb(m, tr),
+                    offset_sec: tr.offset_sec || 0,
+                    trim_start: tr.trim_start || 0,
+                    trim_end: tr.trim_end ?? null,
+                    sync_with_video: tr.sync_with_video !== false,
+                    cut_ranges: (tr.cut_ranges || []).map((c) => ({ start: c.start, end: c.end })),
+                  }));
+                return {
+                  source_audio_indices: m.source_audio_indices,
+                  gains_db: m.source_audio_indices.map((idx) => m.gains_db[idx] ?? 0),
+                  sources,
+                  title: m.title.trim() || '混合音轨',
+                  codec: m.codec,
+                  normalize: m.normalize,
+                  is_default: m.is_default,
+                };
+              })
           : [],
         keep_subtitles: advConfig.subtitle_mode !== 'none' && enabledSubtitles.length > 0,
         subtitle_codecs: media.subtitle_tracks.map((s) => s.codec_name),
@@ -3080,7 +3589,9 @@ export function App() {
     () =>
       formatCaps.supportsAudioEdit
         ? activeTab.audioTracks.filter((tr) => tr.enabled).length +
-          activeTab.mixedTracks.filter((m) => m.enabled && m.source_audio_indices.length >= 2).length
+          activeTab.mixedTracks.filter(
+            (m) => m.enabled && resolveMixSourceIds(m, activeTab.audioTracks).length >= 2
+          ).length
         : activeTab.audioTracks.filter((tr) => tr.source_kind === 'internal').length,
     [activeTab.audioTracks, activeTab.mixedTracks, formatCaps.supportsAudioEdit]
   );
@@ -3093,7 +3604,15 @@ export function App() {
   );
 
   return (
-    <div className="w-full h-full flex flex-col bg-[#090b10] text-zinc-100 overflow-hidden">
+    <div
+      className={`w-full h-full flex flex-col bg-[#090b10] text-zinc-100 overflow-hidden ${
+        activeSplitter === 'inspector'
+          ? 'cursor-col-resize select-none'
+          : activeSplitter === 'timeline'
+          ? 'cursor-row-resize select-none'
+          : ''
+      }`}
+    >
       {/* Multi-Tab Strip (Cmd+T new tab, Cmd+W close tab) */}
       <TabBar
         tabs={tabs}
@@ -3167,6 +3686,8 @@ export function App() {
             draftIn={activeTab.draftIn}
             draftOut={activeTab.draftOut}
             audioTracks={formatCaps.supportsAudioEdit ? activeTab.audioTracks : []}
+            mixedTracks={formatCaps.supportsAudioEdit ? activeTab.mixedTracks : []}
+            activePreviewMixId={activeTab.activePreviewMixId ?? null}
             subtitleTracks={formatCaps.supportsSubtitleEdit ? activeTab.subtitleTracks : []}
             onTogglePause={handleTogglePause}
             onSeek={handleSeek}
@@ -3177,6 +3698,7 @@ export function App() {
             onSetSpeed={handleSetSpeed}
             onToggleHdr={handleToggleHdr}
             onSelectPreviewAudio={handleSelectPreviewAudio}
+            onSelectPreviewMix={handlePreviewMixedTrack}
             onSelectPreviewSubtitle={handleSelectPreviewSubtitle}
             onMarkIn={handleMarkIn}
             onMarkOut={handleMarkOut}
@@ -3184,8 +3706,29 @@ export function App() {
           />
         </div>
 
+        {/* Draggable Vertical Splitter (Video Workspace ↔ Right Inspector, double-click to reset) */}
+        <div
+          onPointerDown={startResizeInspector}
+          onDoubleClick={resetInspectorWidth}
+          title={t('layout.resizeInspectorTitle')}
+          className={`w-[5px] shrink-0 cursor-col-resize relative group flex items-center justify-center transition-colors ${
+            activeSplitter === 'inspector' ? 'bg-cyan-400/35' : 'bg-transparent hover:bg-cyan-400/20'
+          }`}
+        >
+          <div
+            className={`w-[1px] h-full transition-colors ${
+              activeSplitter === 'inspector'
+                ? 'bg-cyan-400'
+                : 'bg-white/[0.08] group-hover:bg-cyan-400/80'
+            }`}
+          />
+        </div>
+
         {/* Right: Tabbed Inspector (剪辑 | 音轨 | 字幕) */}
-        <aside className="w-[385px] shrink-0 bg-[#0d1017] border-l border-white/[0.08] flex flex-col overflow-hidden">
+        <aside
+          style={{ width: `${layoutPrefs.inspectorWidth}px` }}
+          className="shrink-0 bg-[#0d1017] flex flex-col overflow-hidden"
+        >
           <div className="h-[42px] px-2 border-b border-white/[0.07] flex items-center gap-1 shrink-0">
             <button
               onClick={() => updateActiveTab((prev) => ({ ...prev, activePanelTab: 'cut' }))}
@@ -3302,9 +3845,13 @@ export function App() {
                 tracks={activeTab.audioTracks}
                 mixedTracks={activeTab.mixedTracks}
                 activePreviewAid={playerState.aid}
+                activePreviewMixId={activeTab.activePreviewMixId ?? null}
                 isBusy={isBusyWorkspace}
                 onPreviewTrack={handleSelectPreviewAudio}
+                onPreviewMixedTrack={handlePreviewMixedTrack}
+                onLivePreviewMixDraft={handleLivePreviewMixDraft}
                 onUpdateTrack={handleUpdateAudioTrack}
+                onResetTrackTimeline={handleResetAudioTrackTimeline}
                 onToggleAllTracks={handleToggleAllAudioTracks}
                 onMoveTrack={handleMoveAudioTrack}
                 onDeleteTrack={handleDeleteAudioTrack}
@@ -3331,10 +3878,15 @@ export function App() {
                 }}
                 onDeleteMixedTrack={(id) => {
                   recordHistory();
+                  const wasPreviewing = activeTab.activePreviewMixId === id;
                   updateActiveTab((prev) => ({
                     ...prev,
+                    activePreviewMixId: wasPreviewing ? null : prev.activePreviewMixId,
                     mixedTracks: prev.mixedTracks.filter((m) => m.id !== id),
                   }));
+                  if (wasPreviewing && activeTab.audioTracks.length > 0) {
+                    handleSelectPreviewAudio(activeTab.audioTracks[0].mpv_aid);
+                  }
                 }}
               />
             ) : (
@@ -3361,8 +3913,27 @@ export function App() {
         </aside>
       </div>
 
-      {/* Bottom Full-Width Canvas 2D Precision Timeline */}
+      {/* Draggable Horizontal Splitter (Studio Workspace ↔ Bottom Multi-Track Timeline, double-click to reset) */}
+      <div
+        onPointerDown={startResizeTimeline}
+        onDoubleClick={resetTimelineHeight}
+        title={t('layout.resizeTimelineTitle')}
+        className={`h-[5px] shrink-0 cursor-row-resize relative group flex items-center justify-center transition-colors ${
+          activeSplitter === 'timeline' ? 'bg-cyan-400/35' : 'bg-transparent hover:bg-cyan-400/20'
+        }`}
+      >
+        <div
+          className={`h-[1px] w-full transition-colors ${
+            activeSplitter === 'timeline'
+              ? 'bg-cyan-400'
+              : 'bg-white/[0.08] group-hover:bg-cyan-400/80'
+          }`}
+        />
+      </div>
+
+      {/* Bottom Full-Width Multi-Track Precision Timeline (Video + Audio + Mixed Tracks) */}
       <Timeline
+        height={layoutPrefs.timelineHeight}
         duration={duration}
         currentTime={playerState.time_pos}
         keyframes={keyframes}
@@ -3373,6 +3944,11 @@ export function App() {
         draftOut={activeTab.draftOut}
         smartCut={activeTab.smartCut}
         skimmingEnabled={skimmingEnabled}
+        audioTracks={activeTab.audioTracks}
+        mixedTracks={activeTab.mixedTracks}
+        supportsAudioEdit={formatCaps.supportsAudioEdit}
+        activePreviewAid={playerState.aid}
+        activePreviewMixId={activeTab.activePreviewMixId ?? null}
         onToggleSmartCut={() => {
           recordHistory();
           updateActiveTab((prev) => ({ ...prev, smartCut: !prev.smartCut }));
@@ -3383,6 +3959,12 @@ export function App() {
         onSkimCommit={handleSkimCommit}
         onSeek={handleSeek}
         onUpdateRange={handleUpdateRange}
+        onUpdateAudioTrackTimeline={handleUpdateAudioTrackTimeline}
+        onResetAudioTrackTimeline={handleResetAudioTrackTimeline}
+        onCutAudioTrackRange={handleCutAudioTrackRange}
+        onRemoveAudioTrackCut={handleRemoveAudioTrackCut}
+        onPreviewAudioTrack={handleSelectPreviewAudio}
+        onPreviewMixedTrack={handlePreviewMixedTrack}
       />
 
       {/* Top-Left Floating Rounded Toast Notifications (strictly inside top 88px chrome above native video) */}

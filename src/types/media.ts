@@ -163,6 +163,18 @@ export interface EditableAudioTrack {
   original_title: string;
   enabled: boolean;
   is_default: boolean;
+  /** Source media duration in seconds (for multi-track timeline bounds) */
+  source_duration?: number;
+  /** Timeline shift in seconds (+ = right/later, - = left/earlier) */
+  offset_sec?: number;
+  /** Independent head trim in seconds relative to source audio start (>= 0) */
+  trim_start?: number;
+  /** Independent tail trim in seconds relative to source audio start (null/undefined = full source) */
+  trim_end?: number | null;
+  /** Whether global [I]/[O] video cut ranges also cut this audio track (default true) */
+  sync_with_video?: boolean;
+  /** Independent per-track cut-out ranges (in timeline seconds) */
+  cut_ranges?: CutRange[];
 }
 
 export interface EditableSubtitleTrack {
@@ -196,6 +208,7 @@ export interface TabSession {
   audioTracks: EditableAudioTrack[];
   mixedTracks: MixedAudioTrackConfig[];
   subtitleTracks: EditableSubtitleTrack[];
+  activePreviewMixId?: string | null;
   outputDir: string;
   exportFormat: 'mkv' | 'mp4';
 }
@@ -204,6 +217,10 @@ export interface MixedAudioTrackConfig {
   id: string;
   source_audio_indices: number[];
   gains_db: Record<number, number>;
+  /** Unified track IDs supporting both internal and external audio tracks */
+  source_track_ids?: string[];
+  /** Per-track gain in dB keyed by EditableAudioTrack.id */
+  gains_by_id?: Record<string, number>;
   title: string;
   codec: 'flac' | 'pcm_s24le' | 'aac';
   normalize: boolean;
@@ -231,6 +248,7 @@ export interface ExportProgressEvent {
 }
 
 export interface SavedProjectAudioTrack {
+  id?: string;
   source_kind: 'internal' | 'external';
   audio_index: number;
   file_path?: string;
@@ -239,6 +257,11 @@ export interface SavedProjectAudioTrack {
   language: string;
   enabled: boolean;
   is_default: boolean;
+  offset_sec?: number;
+  trim_start?: number;
+  trim_end?: number | null;
+  sync_with_video?: boolean;
+  cut_ranges?: CutRange[];
 }
 
 export interface SavedProjectSubtitleTrack {
