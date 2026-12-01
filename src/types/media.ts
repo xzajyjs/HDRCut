@@ -163,6 +163,8 @@ export interface EditableAudioTrack {
   original_title: string;
   enabled: boolean;
   is_default: boolean;
+  /** Per-track gain adjustment in dB (-24..+12, default 0) */
+  gain_db?: number;
   /** Source media duration in seconds (for multi-track timeline bounds) */
   source_duration?: number;
   /** Timeline shift in seconds (+ = right/later, - = left/earlier) */
@@ -257,6 +259,7 @@ export interface SavedProjectAudioTrack {
   language: string;
   enabled: boolean;
   is_default: boolean;
+  gain_db?: number;
   offset_sec?: number;
   trim_start?: number;
   trim_end?: number | null;

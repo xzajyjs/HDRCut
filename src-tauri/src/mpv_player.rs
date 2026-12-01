@@ -18,17 +18,30 @@ use crate::mpv_mac_gl::MacEmbeddedRenderer;
 use crate::mpv_view::NativeVideoView;
 
 #[derive(Deserialize, Clone, Debug)]
-pub struct PreviewMixSource {
-    pub mpv_aid: i64,
-    pub gain_db: f64,
-    #[serde(default)]
-    pub offset_sec: f64,
-}
-
-#[derive(Deserialize, Clone, Debug)]
 pub struct AudioCutInterval {
     pub start: f64,
     pub end: f64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct PreviewMixSource {
+    #[serde(default)]
+    pub file_path: String,
+    pub mpv_aid: i64,
+    #[serde(default)]
+    pub is_external: bool,
+    #[serde(default)]
+    pub gain_db: f64,
+    #[serde(default)]
+    pub offset_sec: f64,
+    #[serde(default)]
+    pub trim_start: f64,
+    #[serde(default)]
+    pub trim_end: Option<f64>,
+    #[serde(default)]
+    pub source_duration: f64,
+    #[serde(default)]
+    pub cut_ranges: Vec<AudioCutInterval>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -43,6 +56,8 @@ pub struct AudioPlaybackSpec {
     pub is_external: bool,
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub gain_db: f64,
     #[serde(default)]
     pub offset_sec: f64,
     #[serde(default)]
@@ -67,6 +82,7 @@ impl Default for AudioPlaybackSpec {
             mpv_aid: 1,
             is_external: false,
             enabled: true,
+            gain_db: 0.0,
             offset_sec: 0.0,
             trim_start: 0.0,
             trim_end: None,
@@ -78,31 +94,59 @@ impl Default for AudioPlaybackSpec {
     }
 }
 
-/// Evaluates whether a single audio track should be audible at timeline position `t`.
-/// Accounts for enabled state, offset + head/tail trims, and per-track independent cut ranges.
-pub fn is_single_spec_audible_at(spec: &AudioPlaybackSpec, t: f64) -> bool {
-    if !spec.enabled {
+/// Evaluates whether an audio clip window (`offset_sec`, `trim_start`, `trim_end`, `cut_ranges`)
+/// is audible at timeline position `t`.
+pub fn is_audio_window_audible_at(
+    enabled: bool,
+    offset_sec: f64,
+    trim_start: f64,
+    trim_end: Option<f64>,
+    source_duration: f64,
+    cut_ranges: &[AudioCutInterval],
+    t: f64,
+) -> bool {
+    if !enabled {
         return false;
     }
-    let trim_start = spec.trim_start.max(0.0);
-    let clip_start = spec.offset_sec + trim_start;
-    let eff_end = spec.trim_end.unwrap_or_else(|| {
-        if spec.source_duration > 0.05 {
-            spec.source_duration
+    let ts = trim_start.max(0.0);
+    let clip_start = offset_sec + ts;
+    let eff_end = trim_end.unwrap_or_else(|| {
+        if source_duration > 0.05 {
+            source_duration
         } else {
             1e9
         }
     });
-    let clip_end = spec.offset_sec + eff_end.max(trim_start);
+    let clip_end = offset_sec + eff_end.max(ts);
     if t < clip_start - 0.015 || t > clip_end + 0.015 {
         return false;
     }
-    for c in &spec.cut_ranges {
+    for c in cut_ranges {
         if c.end > c.start + 0.01 && t >= c.start && t <= c.end {
             return false;
         }
     }
     true
+}
+
+pub fn is_single_spec_audible_at(spec: &AudioPlaybackSpec, t: f64) -> bool {
+    is_audio_window_audible_at(
+        spec.enabled,
+        spec.offset_sec,
+        spec.trim_start,
+        spec.trim_end,
+        spec.source_duration,
+        &spec.cut_ranges,
+        t,
+    )
+}
+
+fn format_gain_af(gain_db: f64) -> String {
+    if gain_db.abs() > 0.05 {
+        format!("volume={:.2}dB", gain_db.clamp(-48.0, 24.0))
+    } else {
+        String::new()
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -118,8 +162,10 @@ pub struct PlayerStateEvent {
     pub hdr_passthrough: bool,
 }
 
-/// Dedicated audio-only libmpv handle (`vo=null, vid=no`) used whenever an audio track
-/// has a non-zero timeline offset, so video playback NEVER stalls on large 4K demuxer seeks.
+/// Dedicated audio-only libmpv handle (`vo=null, vid=no`) used for:
+/// 1) Offset single audio tracks (decouples audio seeking from 4K HDR video demuxing)
+/// 2) Multi-track Mixed Audio preview (one handle per source track, supporting arbitrary
+///    independent offsets, trims, cuts, external files & live dB gains without lavfi stalls!).
 struct AuxAudioCore {
     lib: Arc<LibMpv>,
     handle: MpvHandle,
@@ -127,6 +173,7 @@ struct AuxAudioCore {
     file_loaded_seq: Arc<AtomicU64>,
     loaded_path: String,
     loaded_aid: i64,
+    applied_af: String,
     is_paused: bool,
     is_muted: bool,
 }
@@ -194,12 +241,13 @@ impl AuxAudioCore {
             file_loaded_seq,
             loaded_path: String::new(),
             loaded_aid: 0,
+            applied_af: String::new(),
             is_paused: true,
             is_muted: true,
         })
     }
 
-    fn ensure_loaded(&mut self, file_path: &str, aid: i64, volume: f64, speed: f64) {
+    fn ensure_loaded(&mut self, file_path: &str, aid: i64, gain_db: f64, volume: f64, speed: f64) {
         if file_path.is_empty() {
             return;
         }
@@ -228,6 +276,11 @@ impl AuxAudioCore {
             let _ = self.lib.set_prop_i64(self.handle, "aid", aid);
             self.loaded_aid = aid;
         }
+        let next_af = format_gain_af(gain_db);
+        if self.applied_af != next_af {
+            let _ = self.lib.set_prop_str(self.handle, "af", &next_af);
+            self.applied_af = next_af;
+        }
         let _ = self
             .lib
             .set_prop_f64(self.handle, "volume", volume.clamp(0.0, 150.0));
@@ -251,15 +304,36 @@ impl AuxAudioCore {
         let _ = self.lib.run_command_async(self.handle, &["stop"]);
         self.loaded_path.clear();
         self.loaded_aid = 0;
+        self.applied_af.clear();
         self.is_paused = true;
         self.is_muted = true;
     }
 
-    fn sync_to_video(&mut self, spec: &AudioPlaybackSpec, video_t: f64, video_paused: bool, force_seek: bool) {
-        let audible = is_single_spec_audible_at(spec, video_t);
-        let audio_t = video_t - spec.offset_sec;
+    #[allow(clippy::too_many_arguments)]
+    fn sync_window(
+        &mut self,
+        enabled: bool,
+        offset_sec: f64,
+        trim_start: f64,
+        trim_end: Option<f64>,
+        source_duration: f64,
+        cut_ranges: &[AudioCutInterval],
+        video_t: f64,
+        video_paused: bool,
+        force_seek: bool,
+    ) {
+        let audible = is_audio_window_audible_at(
+            enabled,
+            offset_sec,
+            trim_start,
+            trim_end,
+            source_duration,
+            cut_ranges,
+            video_t,
+        );
+        let audio_t = video_t - offset_sec;
         let in_source = audio_t >= -0.02
-            && (spec.source_duration <= 0.05 || audio_t <= spec.source_duration + 0.05);
+            && (source_duration <= 0.05 || audio_t <= source_duration + 0.05);
 
         if video_paused || !audible || !in_source {
             self.pause_and_mute();
@@ -302,6 +376,56 @@ impl AuxAudioCore {
     }
 }
 
+fn sync_aux_pool_for_spec(
+    pool: &mut [AuxAudioCore],
+    spec: &AudioPlaybackSpec,
+    video_t: f64,
+    video_paused: bool,
+    force_seek: bool,
+) {
+    if spec.mode == "single" && spec.enabled && spec.offset_sec.abs() >= 0.01 {
+        if let Some(aux0) = pool.get_mut(0) {
+            aux0.sync_window(
+                spec.enabled,
+                spec.offset_sec,
+                spec.trim_start,
+                spec.trim_end,
+                spec.source_duration,
+                &spec.cut_ranges,
+                video_t,
+                video_paused,
+                force_seek,
+            );
+        }
+        for extra in pool.iter_mut().skip(1) {
+            extra.pause_and_mute();
+        }
+    } else if spec.mode == "mix" && spec.enabled && !spec.mix_sources.is_empty() {
+        for (i, src) in spec.mix_sources.iter().enumerate() {
+            if let Some(aux) = pool.get_mut(i) {
+                aux.sync_window(
+                    true,
+                    src.offset_sec,
+                    src.trim_start,
+                    src.trim_end,
+                    src.source_duration,
+                    &src.cut_ranges,
+                    video_t,
+                    video_paused,
+                    force_seek,
+                );
+            }
+        }
+        for extra in pool.iter_mut().skip(spec.mix_sources.len()) {
+            extra.pause_and_mute();
+        }
+    } else {
+        for aux in pool.iter_mut() {
+            aux.pause_and_mute();
+        }
+    }
+}
+
 struct MpvCore {
     lib: Arc<LibMpv>,
     handle: MpvHandle,
@@ -311,6 +435,7 @@ struct MpvCore {
     view: Arc<NativeVideoView>,
     shutdown: Arc<AtomicBool>,
     current_hdr_kind: Mutex<Option<String>>,
+    applied_main_af: Mutex<String>,
 }
 
 unsafe impl Send for MpvCore {}
@@ -318,7 +443,7 @@ unsafe impl Sync for MpvCore {}
 
 pub struct MpvPlayer {
     core: Mutex<Option<MpvCore>>,
-    aux_audio: Arc<Mutex<Option<AuxAudioCore>>>,
+    aux_audios: Arc<Mutex<Vec<AuxAudioCore>>>,
     audio_spec: Arc<Mutex<AudioPlaybackSpec>>,
     main_muted: Arc<AtomicBool>,
     last_state: Arc<Mutex<PlayerStateEvent>>,
@@ -335,7 +460,7 @@ impl MpvPlayer {
     pub fn new() -> Self {
         Self {
             core: Mutex::new(None),
-            aux_audio: Arc::new(Mutex::new(None)),
+            aux_audios: Arc::new(Mutex::new(Vec::new())),
             audio_spec: Arc::new(Mutex::new(AudioPlaybackSpec::default())),
             main_muted: Arc::new(AtomicBool::new(false)),
             last_state: Arc::new(Mutex::new(PlayerStateEvent {
@@ -402,7 +527,6 @@ impl MpvPlayer {
             (handle, view)
         };
 
-        // Observe properties for real-time UI sync
         let _ = lib.observe(handle, 1, "time-pos", MPV_FORMAT_DOUBLE);
         let _ = lib.observe(handle, 2, "duration", MPV_FORMAT_DOUBLE);
         let _ = lib.observe(handle, 3, "pause", MPV_FORMAT_FLAG);
@@ -421,7 +545,7 @@ impl MpvPlayer {
             self.last_state.clone(),
             self.file_loaded_seq.clone(),
             self.audio_spec.clone(),
-            self.aux_audio.clone(),
+            self.aux_audios.clone(),
             self.main_muted.clone(),
         );
 
@@ -435,6 +559,7 @@ impl MpvPlayer {
             view,
             shutdown,
             current_hdr_kind: Mutex::new(None),
+            applied_main_af: Mutex::new(String::new()),
         });
 
         Ok(loaded_path)
@@ -493,8 +618,7 @@ impl MpvPlayer {
         start_time: Option<f64>,
         start_paused: Option<bool>,
     ) -> Result<(), String> {
-        // Reset aux audio & audio spec on new video load
-        if let Some(aux) = self.aux_audio.lock().as_mut() {
+        for aux in self.aux_audios.lock().iter_mut() {
             aux.stop();
         }
         *self.audio_spec.lock() = AudioPlaybackSpec {
@@ -503,6 +627,7 @@ impl MpvPlayer {
             mpv_aid: 1,
             is_external: false,
             enabled: true,
+            gain_db: 0.0,
             offset_sec: 0.0,
             trim_start: 0.0,
             trim_end: None,
@@ -519,6 +644,7 @@ impl MpvPlayer {
             let core = guard.as_ref().ok_or("播放器尚未初始化")?;
 
             *core.current_hdr_kind.lock() = hdr_format.map(|s| s.to_string());
+            *core.applied_main_af.lock() = String::new();
             let hdr_on = self.last_state.lock().hdr_passthrough;
 
             #[cfg(target_os = "macos")]
@@ -536,6 +662,7 @@ impl MpvPlayer {
                 _ => "none".to_string(),
             };
             let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
+            let _ = core.lib.set_prop_str(core.handle, "af", "");
             let _ = core.lib.set_prop_f64(core.handle, "audio-delay", 0.0);
             let _ = core.lib.set_prop_flag(core.handle, "mute", false);
             let _ = core.lib.set_prop_str(core.handle, "start", &start_val);
@@ -558,7 +685,7 @@ impl MpvPlayer {
     }
 
     pub fn stop_and_hide(&self, window: &WebviewWindow) -> Result<(), String> {
-        if let Some(aux) = self.aux_audio.lock().as_mut() {
+        for aux in self.aux_audios.lock().iter_mut() {
             aux.stop();
         }
         let guard = self.core.lock();
@@ -647,7 +774,7 @@ impl MpvPlayer {
     }
 
     pub fn frame_step(&self, forward: bool) -> Result<(), String> {
-        if let Some(aux) = self.aux_audio.lock().as_mut() {
+        for aux in self.aux_audios.lock().iter_mut() {
             aux.pause_and_mute();
         }
         let guard = self.core.lock();
@@ -657,11 +784,11 @@ impl MpvPlayer {
     }
 
     /// Unified audio playback state controller:
-    /// - `mode == "none"` or `!enabled`: silences playback immediately (fixes unchecked audio still playing).
-    /// - `mode == "single"` with `offset_sec == 0`: uses native video handle with real-time trim/cut mute-gating.
-    /// - `mode == "single"` with `offset_sec != 0`: uses dedicated audio-only `AuxAudioCore` (`vid=no`) so video
-    ///   NEVER freezes or stalls regardless of file size or offset magnitude, while respecting trim/cut silence.
-    /// - `mode == "mix"`: uses `lavfi-complex` live multi-track mixing (internal + external sources).
+    /// - `mode == "none"` or `!enabled`: immediately silences playback.
+    /// - `mode == "single"` with `offset_sec == 0`: native video handle + live `af=volume` + real-time trim/cut mute-gate.
+    /// - `mode == "single"` with `offset_sec != 0`: dedicated audio-only `AuxAudioCore` (`vid=no`) so video NEVER stalls.
+    /// - `mode == "mix"`: dedicated `AuxAudioCore` per source track so ANY combination of internal/external tracks,
+    ///   independent offsets, trims, cuts, and live dB gains plays smoothly without lavfi demuxer stalls!
     pub fn set_audio_playback_spec(&self, spec: AudioPlaybackSpec) -> Result<(), String> {
         *self.audio_spec.lock() = spec.clone();
 
@@ -675,8 +802,8 @@ impl MpvPlayer {
         };
 
         // Branch A: Silenced / all audio unchecked
-        if spec.mode == "none" || (spec.mode == "single" && !spec.enabled) {
-            if let Some(aux) = self.aux_audio.lock().as_mut() {
+        if spec.mode == "none" || !spec.enabled {
+            for aux in self.aux_audios.lock().iter_mut() {
                 aux.pause_and_mute();
             }
             let guard = self.core.lock();
@@ -690,25 +817,60 @@ impl MpvPlayer {
             return Ok(());
         }
 
-        // Branch B: Mixed audio track live preview (`lavfi-complex`)
+        // Branch B: Mixed audio track -> Multi-AuxAudioCore real-time mixing!
+        // Works seamlessly regardless of source offsets, head/tail trims, independent cuts, or external files!
         if spec.mode == "mix" {
-            if let Some(aux) = self.aux_audio.lock().as_mut() {
-                aux.pause_and_mute();
+            let valid_sources: Vec<&PreviewMixSource> = spec
+                .mix_sources
+                .iter()
+                .filter(|s| !s.file_path.is_empty() && s.mpv_aid > 0)
+                .collect();
+
+            if valid_sources.is_empty() {
+                for aux in self.aux_audios.lock().iter_mut() {
+                    aux.pause_and_mute();
+                }
+                return Ok(());
             }
-            if !spec.enabled {
+
+            // Decouple main video handle so video plays smoothly with zero demuxer blocking
+            {
                 let guard = self.core.lock();
                 let core = guard.as_ref().ok_or("播放器尚未初始化")?;
                 let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
+                let _ = core.lib.set_prop_f64(core.handle, "audio-delay", 0.0);
                 let _ = core.lib.set_prop_str(core.handle, "aid", "no");
-                let _ = core.lib.set_prop_flag(core.handle, "mute", true);
-                self.main_muted.store(true, Ordering::SeqCst);
-                self.last_state.lock().aid = 0;
-                return Ok(());
+                let _ = core.lib.set_prop_flag(core.handle, "mute", false);
+                self.main_muted.store(false, Ordering::SeqCst);
             }
-            return self.apply_lavfi_mix(&spec.mix_sources, spec.mix_normalize);
+            self.last_state.lock().aid = -1;
+
+            // Optional anti-clip normalization (`-20 * log10(N)` dB per source, matching `amix normalize=1`)
+            let norm_db = if spec.mix_normalize && valid_sources.len() > 1 {
+                -20.0 * (valid_sources.len() as f64).log10()
+            } else {
+                0.0
+            };
+
+            let mut pool = self.aux_audios.lock();
+            while pool.len() < valid_sources.len() {
+                pool.push(AuxAudioCore::create(lib.clone())?);
+            }
+            for (i, src) in valid_sources.iter().enumerate() {
+                let target_aux_aid = if src.is_external { 1 } else { src.mpv_aid.max(1) };
+                pool[i].ensure_loaded(
+                    &src.file_path,
+                    target_aux_aid,
+                    src.gain_db + norm_db,
+                    volume,
+                    speed,
+                );
+            }
+            sync_aux_pool_for_spec(&mut pool, &spec, cur_t, paused, true);
+            return Ok(());
         }
 
-        // Branch C: Single track with non-zero offset -> dedicated audio-only `AuxAudioCore` (`vid=no`)
+        // Branch C: Single track with non-zero offset -> dedicated `aux_audios[0]` (`vid=no`)
         if spec.offset_sec.abs() >= 0.01 && !spec.file_path.is_empty() {
             {
                 let guard = self.core.lock();
@@ -721,26 +883,34 @@ impl MpvPlayer {
             }
             self.last_state.lock().aid = spec.mpv_aid.max(1);
 
-            let mut aux_guard = self.aux_audio.lock();
-            if aux_guard.is_none() {
-                *aux_guard = Some(AuxAudioCore::create(lib)?);
+            let mut pool = self.aux_audios.lock();
+            if pool.is_empty() {
+                pool.push(AuxAudioCore::create(lib)?);
             }
-            if let Some(aux) = aux_guard.as_mut() {
-                let target_aux_aid = if spec.is_external { 1 } else { spec.mpv_aid.max(1) };
-                aux.ensure_loaded(&spec.file_path, target_aux_aid, volume, speed);
-                aux.sync_to_video(&spec, cur_t, paused, true);
-            }
+            let target_aux_aid = if spec.is_external { 1 } else { spec.mpv_aid.max(1) };
+            pool[0].ensure_loaded(&spec.file_path, target_aux_aid, spec.gain_db, volume, speed);
+            sync_aux_pool_for_spec(&mut pool, &spec, cur_t, paused, true);
             return Ok(());
         }
 
-        // Branch D: Single track with 0 offset -> native main handle + exact trim/cut mute gate
-        if let Some(aux) = self.aux_audio.lock().as_mut() {
+        // Branch D: Single track with 0 offset -> native main handle + live `af=volume` + trim/cut mute gate
+        for aux in self.aux_audios.lock().iter_mut() {
             aux.pause_and_mute();
         }
         let guard = self.core.lock();
         let core = guard.as_ref().ok_or("播放器尚未初始化")?;
         let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
         let _ = core.lib.set_prop_f64(core.handle, "audio-delay", 0.0);
+
+        let next_af = format_gain_af(spec.gain_db);
+        {
+            let mut cur_af = core.applied_main_af.lock();
+            if *cur_af != next_af {
+                let _ = core.lib.set_prop_str(core.handle, "af", &next_af);
+                *cur_af = next_af;
+            }
+        }
+
         if spec.mpv_aid <= 0 {
             let _ = core.lib.set_prop_str(core.handle, "aid", "no");
             let _ = core.lib.set_prop_flag(core.handle, "mute", true);
@@ -756,85 +926,18 @@ impl MpvPlayer {
         Ok(())
     }
 
-    fn apply_lavfi_mix(
-        &self,
-        sources: &[PreviewMixSource],
-        normalize: bool,
-    ) -> Result<(), String> {
-        let guard = self.core.lock();
-        let core = guard.as_ref().ok_or("播放器尚未初始化")?;
-
-        let valid: Vec<&PreviewMixSource> = sources.iter().filter(|s| s.mpv_aid > 0).collect();
-        if valid.is_empty() {
-            let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
-            return Ok(());
-        }
-
-        let _ = core.lib.set_prop_str(core.handle, "lavfi-complex", "");
-        let _ = core.lib.set_prop_str(core.handle, "aid", "no");
-        let _ = core.lib.set_prop_f64(core.handle, "audio-delay", 0.0);
-        let _ = core.lib.set_prop_flag(core.handle, "mute", false);
-        self.main_muted.store(false, Ordering::SeqCst);
-
-        // Keep relative delays inside lavfi-complex (capped safely to avoid demuxer buffer stalls)
-        let min_offset = valid
-            .iter()
-            .map(|s| s.offset_sec)
-            .fold(f64::INFINITY, f64::min);
-        let base = if min_offset.is_finite() { min_offset } else { 0.0 };
-
-        let mut parts: Vec<String> = Vec::new();
-        let mut labels = String::new();
-        for (i, src) in valid.iter().enumerate() {
-            let mut chain: Vec<String> = Vec::new();
-            if src.gain_db.abs() > 0.05 {
-                chain.push(format!("volume={:.2}dB", src.gain_db));
-            }
-            let rel_delay_ms = ((src.offset_sec - base).clamp(0.0, 30.0) * 1000.0).round() as i64;
-            if rel_delay_ms >= 5 {
-                chain.push(format!("adelay={rel_delay_ms}:all=1"));
-            }
-            if chain.is_empty() {
-                chain.push("anull".to_string());
-            }
-            let out_lbl = format!("mx{i}");
-            parts.push(format!("[aid{}]{}[{out_lbl}]", src.mpv_aid, chain.join(",")));
-            labels.push_str(&format!("[{out_lbl}]"));
-        }
-
-        let norm_flag = if normalize { 1 } else { 0 };
-        let n = valid.len();
-        if n == 1 {
-            let graph = parts[0].replace("[mx0]", "[ao]");
-            core.lib.set_prop_str(core.handle, "lavfi-complex", &graph)?;
-        } else {
-            parts.push(format!(
-                "{labels}amix=inputs={n}:duration=longest:dropout_transition=0:normalize={norm_flag}[ao]"
-            ));
-            let graph = parts.join(";");
-            core.lib.set_prop_str(core.handle, "lavfi-complex", &graph)?;
-        }
-
-        self.last_state.lock().aid = -1;
-        Ok(())
-    }
-
     fn sync_audio_for_state(&self, video_t: f64, paused: bool, force_seek: bool) {
         let spec = self.audio_spec.lock().clone();
-        if spec.mode != "single" {
-            return;
-        }
-        if !spec.enabled {
-            if let Some(aux) = self.aux_audio.lock().as_mut() {
+        if !spec.enabled || spec.mode == "none" {
+            for aux in self.aux_audios.lock().iter_mut() {
                 aux.pause_and_mute();
             }
             return;
         }
-        if spec.offset_sec.abs() >= 0.01 {
-            if let Some(aux) = self.aux_audio.lock().as_mut() {
-                aux.sync_to_video(&spec, video_t, paused, force_seek);
-            }
-        } else {
+        if spec.mode == "mix" || (spec.mode == "single" && spec.offset_sec.abs() >= 0.01) {
+            let mut pool = self.aux_audios.lock();
+            sync_aux_pool_for_spec(&mut pool, &spec, video_t, paused, force_seek);
+        } else if spec.mode == "single" {
             let audible = is_single_spec_audible_at(&spec, video_t);
             let want_muted = !audible;
             if self.main_muted.swap(want_muted, Ordering::SeqCst) != want_muted {
@@ -846,7 +949,7 @@ impl MpvPlayer {
     }
 
     pub fn set_audio_track(&self, aid: i64) -> Result<(), String> {
-        if let Some(aux) = self.aux_audio.lock().as_mut() {
+        for aux in self.aux_audios.lock().iter_mut() {
             aux.pause_and_mute();
         }
         {
@@ -938,7 +1041,7 @@ impl MpvPlayer {
     }
 
     pub fn add_audio_file(&self, path: &str) -> Result<i64, String> {
-        if let Some(aux) = self.aux_audio.lock().as_mut() {
+        for aux in self.aux_audios.lock().iter_mut() {
             aux.pause_and_mute();
         }
         let guard = self.core.lock();
@@ -967,7 +1070,7 @@ impl MpvPlayer {
 
     pub fn set_volume(&self, volume: f64) -> Result<(), String> {
         let clamped = volume.clamp(0.0, 150.0);
-        if let Some(aux) = self.aux_audio.lock().as_ref() {
+        for aux in self.aux_audios.lock().iter() {
             let _ = aux.lib.set_prop_f64(aux.handle, "volume", clamped);
         }
         let guard = self.core.lock();
@@ -977,7 +1080,7 @@ impl MpvPlayer {
 
     pub fn set_speed(&self, speed: f64) -> Result<(), String> {
         let clamped = speed.clamp(0.25, 4.0);
-        if let Some(aux) = self.aux_audio.lock().as_ref() {
+        for aux in self.aux_audios.lock().iter() {
             let _ = aux.lib.set_prop_f64(aux.handle, "speed", clamped);
         }
         let guard = self.core.lock();
@@ -1012,7 +1115,8 @@ impl MpvPlayer {
     }
 
     pub fn shutdown(&self) {
-        if let Some(aux) = self.aux_audio.lock().take() {
+        let drained: Vec<AuxAudioCore> = self.aux_audios.lock().drain(..).collect();
+        for aux in drained {
             aux.shutdown();
         }
         let core = self.core.lock().take();
@@ -1156,7 +1260,7 @@ fn spawn_event_loop(
     state: Arc<Mutex<PlayerStateEvent>>,
     file_loaded_seq: Arc<AtomicU64>,
     audio_spec: Arc<Mutex<AudioPlaybackSpec>>,
-    aux_audio: Arc<Mutex<Option<AuxAudioCore>>>,
+    aux_audios: Arc<Mutex<Vec<AuxAudioCore>>>,
     main_muted: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
@@ -1186,7 +1290,7 @@ fn spawn_event_loop(
                     dirty = true;
                 }
                 MPV_EVENT_END_FILE => {
-                    if let Some(aux) = aux_audio.lock().as_mut() {
+                    for aux in aux_audios.lock().iter_mut() {
                         aux.pause_and_mute();
                     }
                     dirty = true;
@@ -1248,7 +1352,7 @@ fn spawn_event_loop(
                                             unsafe { *(prop.data as *const c_int) } != 0;
                                         immediate = true;
                                         if st.eof_reached {
-                                            if let Some(aux) = aux_audio.lock().as_mut() {
+                                            for aux in aux_audios.lock().iter_mut() {
                                                 aux.pause_and_mute();
                                             }
                                         }
@@ -1258,23 +1362,20 @@ fn spawn_event_loop(
                                 (st.time_pos, st.paused)
                             };
 
-                            // Real-time trim/cut mute-gate + aux shifted-audio sync (~30Hz!)
+                            // Real-time trim/cut mute-gate + multi-aux sync (~30Hz!)
                             if time_or_pause_changed {
                                 let spec = audio_spec.lock().clone();
-                                if spec.mode == "single" && spec.enabled {
-                                    if spec.offset_sec.abs() >= 0.01 {
-                                        if let Some(aux) = aux_audio.lock().as_mut() {
-                                            aux.sync_to_video(&spec, cur_t, cur_paused, false);
-                                        }
-                                    } else {
-                                        let audible = is_single_spec_audible_at(&spec, cur_t);
-                                        let want_muted = !audible;
-                                        if main_muted.swap(want_muted, Ordering::SeqCst)
-                                            != want_muted
-                                        {
-                                            let _ =
-                                                lib.set_prop_flag(handle, "mute", want_muted);
-                                        }
+                                if spec.enabled
+                                    && (spec.mode == "mix"
+                                        || (spec.mode == "single" && spec.offset_sec.abs() >= 0.01))
+                                {
+                                    let mut pool = aux_audios.lock();
+                                    sync_aux_pool_for_spec(&mut pool, &spec, cur_t, cur_paused, false);
+                                } else if spec.mode == "single" && spec.enabled {
+                                    let audible = is_single_spec_audible_at(&spec, cur_t);
+                                    let want_muted = !audible;
+                                    if main_muted.swap(want_muted, Ordering::SeqCst) != want_muted {
+                                        let _ = lib.set_prop_flag(handle, "mute", want_muted);
                                     }
                                 }
                             }
@@ -1311,7 +1412,6 @@ mod tests {
             cut_ranges: vec![AudioCutInterval { start: 25.0, end: 30.0 }],
             ..Default::default()
         };
-        // Active timeline window = [10+5, 10+40] = [15, 50], minus [25, 30]
         assert!(!is_single_spec_audible_at(&spec, 0.0));
         assert!(!is_single_spec_audible_at(&spec, 14.5));
         assert!(is_single_spec_audible_at(&spec, 15.0));

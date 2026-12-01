@@ -509,6 +509,63 @@ export const AudioTrackPanel: React.FC<AudioTrackPanelProps> = ({
                       />
                     </div>
 
+                    {/* Per-Track Volume / Gain Control (-24dB ~ +12dB) */}
+                    {(() => {
+                      const trackGain = track.gain_db ?? 0;
+                      const pct = Math.max(0, Math.min(100, ((trackGain + 24) / 36) * 100));
+                      return (
+                        <div className="mt-2 flex items-center gap-2">
+                          <div
+                            className="flex items-center gap-1 text-[10px] text-zinc-400 shrink-0"
+                            title={t('audio.trackGainTitle')}
+                          >
+                            <Volume2 className="w-3 h-3 text-cyan-400/80" />
+                            <span>{t('audio.trackGainLabel')}</span>
+                          </div>
+                          <div className="relative flex-1 flex items-center h-4">
+                            <div className="w-full h-1.5 rounded-full bg-white/[0.12] overflow-hidden pointer-events-none">
+                              <div
+                                className="h-full bg-gradient-to-r from-sky-500 to-cyan-400"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <input
+                              type="range"
+                              min={-24}
+                              max={12}
+                              step={0.5}
+                              value={trackGain}
+                              onChange={(e) =>
+                                onUpdateTrack(track.id, { gain_db: Number(e.target.value) })
+                              }
+                              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                              title={t('audio.trackGainTitle')}
+                            />
+                            <div
+                              className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white shadow ring-1 ring-cyan-400/60"
+                              style={{ left: `${pct}%` }}
+                            />
+                          </div>
+                          <span
+                            className={`text-[10px] font-mono-num w-11 text-right shrink-0 ${
+                              Math.abs(trackGain) > 0.05 ? 'text-cyan-300 font-semibold' : 'text-zinc-400'
+                            }`}
+                          >
+                            {trackGain > 0 ? `+${trackGain.toFixed(1)}` : trackGain.toFixed(1)}dB
+                          </span>
+                          <button
+                            type="button"
+                            disabled={Math.abs(trackGain) < 0.05}
+                            onClick={() => onUpdateTrack(track.id, { gain_db: 0 })}
+                            className="p-0.5 rounded hover:bg-white/[0.1] text-zinc-500 hover:text-zinc-200 disabled:opacity-20 cursor-pointer shrink-0"
+                            title={t('audio.trackGainResetTitle')}
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
+                      );
+                    })()}
+
                     {/* Timeline Edit Summary Chips (offset / trim / independent cuts) */}
                     {hasTimelineEdits && (
                       <div className="mt-2 pt-1.5 border-t border-white/[0.06] flex items-center justify-between gap-1.5 flex-wrap">

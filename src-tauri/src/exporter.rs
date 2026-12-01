@@ -28,6 +28,8 @@ pub struct ExportAudioTrack {
     pub language: Option<String>,
     pub is_default: bool,
     #[serde(default)]
+    pub gain_db: f64,
+    #[serde(default)]
     pub offset_sec: f64,
     #[serde(default)]
     pub trim_start: f64,
@@ -99,6 +101,8 @@ pub struct ExportExternalAudioTrack {
     pub title: String,
     pub language: Option<String>,
     pub is_default: bool,
+    #[serde(default)]
+    pub gain_db: f64,
     #[serde(default)]
     pub offset_sec: f64,
     #[serde(default)]
@@ -564,6 +568,7 @@ impl ExportManager {
                 continue;
             }
             let needs_filter = audio_needs_timeline_filter(
+                ext_a.gain_db,
                 ext_a.offset_sec,
                 ext_a.trim_start,
                 ext_a.trim_end,
@@ -675,6 +680,7 @@ impl ExportManager {
         let mut internal_filtered_pads: Vec<Option<String>> = Vec::new();
         for (i, track) in req.keep_audio_tracks.iter().enumerate() {
             let needs_filter = audio_needs_timeline_filter(
+                track.gain_db,
                 track.offset_sec,
                 track.trim_start,
                 track.trim_end,
@@ -705,7 +711,7 @@ impl ExportManager {
                 let out_lbl = push_audio_timeline_filter(
                     &format!("{raw_idx}:a:{}", track.audio_index),
                     &pieces,
-                    0.0,
+                    track.gain_db,
                     expected_duration,
                     &format!("ia{i}"),
                     &mut filter_parts,
@@ -723,6 +729,7 @@ impl ExportManager {
                 continue;
             };
             let needs_filter = audio_needs_timeline_filter(
+                ext_a.gain_db,
                 ext_a.offset_sec,
                 ext_a.trim_start,
                 ext_a.trim_end,
@@ -747,7 +754,7 @@ impl ExportManager {
                 let out_lbl = push_audio_timeline_filter(
                     &format!("{in_idx}:a:0"),
                     &pieces,
-                    0.0,
+                    ext_a.gain_db,
                     expected_duration,
                     &format!("ea{i}"),
                     &mut filter_parts,
@@ -807,6 +814,7 @@ impl ExportManager {
                         continue;
                     };
                     let needs_filter = audio_needs_timeline_filter(
+                        0.0,
                         src.offset_sec,
                         src.trim_start,
                         src.trim_end,
@@ -1949,6 +1957,7 @@ pub(crate) struct AudioPiece {
 }
 
 pub(crate) fn audio_needs_timeline_filter(
+    gain_db: f64,
     offset_sec: f64,
     trim_start: f64,
     trim_end: Option<f64>,
@@ -1958,7 +1967,7 @@ pub(crate) fn audio_needs_timeline_filter(
     total_source_duration: f64,
     is_external: bool,
 ) -> bool {
-    if offset_sec.abs() > 0.005 || trim_start > 0.005 || !cut_ranges.is_empty() {
+    if gain_db.abs() > 0.05 || offset_sec.abs() > 0.005 || trim_start > 0.005 || !cut_ranges.is_empty() {
         return true;
     }
     if !sync_with_video && !is_full_file {

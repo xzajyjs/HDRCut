@@ -825,6 +825,7 @@ pub async fn run_advanced_export(
                 continue;
             }
             let needs_filter = audio_needs_timeline_filter(
+                ext_a.gain_db,
                 ext_a.offset_sec,
                 ext_a.trim_start,
                 ext_a.trim_end,
@@ -946,6 +947,7 @@ pub async fn run_advanced_export(
     if cfg.audio_mode != "none" {
         for (i, track) in req.keep_audio_tracks.iter().enumerate() {
             let needs_filter = audio_needs_timeline_filter(
+                track.gain_db,
                 track.offset_sec,
                 track.trim_start,
                 track.trim_end,
@@ -976,7 +978,7 @@ pub async fn run_advanced_export(
                 let pad = push_audio_timeline_filter(
                     &format!("{raw_idx}:a:{}", track.audio_index),
                     &pieces,
-                    0.0,
+                    track.gain_db,
                     expected_duration,
                     &format!("adv_ia{i}"),
                     &mut audio_fc_parts,
@@ -993,6 +995,7 @@ pub async fn run_advanced_export(
                 continue;
             };
             let needs_filter = audio_needs_timeline_filter(
+                ext_a.gain_db,
                 ext_a.offset_sec,
                 ext_a.trim_start,
                 ext_a.trim_end,
@@ -1017,7 +1020,7 @@ pub async fn run_advanced_export(
                 let pad = push_audio_timeline_filter(
                     &format!("{in_idx}:a:0"),
                     &pieces,
-                    0.0,
+                    ext_a.gain_db,
                     expected_duration,
                     &format!("adv_ea{i}"),
                     &mut audio_fc_parts,
@@ -1076,6 +1079,7 @@ pub async fn run_advanced_export(
                         continue;
                     };
                     let needs_filter = audio_needs_timeline_filter(
+                        0.0,
                         src.offset_sec,
                         src.trim_start,
                         src.trim_end,

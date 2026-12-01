@@ -143,7 +143,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '1.8.1';
+const APP_VERSION = '1.8.2';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -667,39 +667,74 @@ export function App() {
         }));
       }
 
-      // Restore tab's playback settings (audio track or active live mix, audio delay, subtitle track, sub delay, speed, volume, HDR)
+      // Restore tab's playback settings (audio track or active live mix, per-track gain/offset/trim, subtitle track, speed, volume, HDR)
       const hydratedAudio = tab.audioTracks.map((a) =>
         newAidMap.has(a.id) ? { ...a, mpv_aid: newAidMap.get(a.id)! } : a
       );
       const activeMix = tab.activePreviewMixId
         ? tab.mixedTracks.find((m) => m.id === tab.activePreviewMixId)
         : null;
-      if (activeMix) {
+      if (activeMix && activeMix.enabled) {
         const srcIds = resolveMixSourceIds(activeMix, hydratedAudio);
-        const sources = srcIds
+        const mixSources = srcIds
           .map((id) => hydratedAudio.find((tr) => tr.id === id))
           .filter((tr): tr is EditableAudioTrack => Boolean(tr && tr.mpv_aid > 0))
           .map((tr) => ({
+            file_path: tr.source_kind === 'external' ? tr.file_path || '' : tab.media!.file_path,
             mpv_aid: tr.mpv_aid,
-            gain_db: resolveMixGainDb(activeMix, tr),
+            is_external: tr.source_kind === 'external',
+            gain_db: (tr.gain_db || 0) + resolveMixGainDb(activeMix, tr),
             offset_sec: tr.offset_sec || 0,
+            trim_start: tr.trim_start || 0,
+            trim_end: tr.trim_end ?? null,
+            source_duration: tr.source_duration || tab.media!.duration || 0,
+            cut_ranges: (tr.cut_ranges || []).map((c) => ({ start: c.start, end: c.end })),
           }));
-        if (sources.length >= 2) {
-          await invoke('player_set_audio_mix', {
-            sources,
-            normalize: activeMix.normalize,
+        if (mixSources.length >= 2) {
+          await invoke('player_set_audio_playback_spec', {
+            spec: {
+              mode: 'mix',
+              enabled: true,
+              mix_sources: mixSources,
+              mix_normalize: activeMix.normalize,
+            },
           }).catch(() => {});
         } else {
-          await invoke('player_set_audio_track', { aid: restoredAid }).catch(() => {});
-          await invoke('player_set_audio_delay', {
-            seconds: activeAudioTrack?.offset_sec ?? 0,
+          await invoke('player_set_audio_playback_spec', {
+            spec: { mode: 'none', enabled: false },
           }).catch(() => {});
         }
       } else {
-        await invoke('player_set_audio_track', { aid: restoredAid }).catch(() => {});
-        await invoke('player_set_audio_delay', {
-          seconds: activeAudioTrack?.offset_sec ?? 0,
-        }).catch(() => {});
+        const restoredAudio = hydratedAudio.find((a) => a.mpv_aid === restoredAid);
+        if (restoredAudio && restoredAudio.enabled) {
+          await invoke('player_set_audio_playback_spec', {
+            spec: {
+              mode: 'single',
+              file_path:
+                restoredAudio.source_kind === 'external'
+                  ? restoredAudio.file_path || ''
+                  : tab.media.file_path,
+              mpv_aid: restoredAudio.mpv_aid,
+              is_external: restoredAudio.source_kind === 'external',
+              enabled: true,
+              gain_db: restoredAudio.gain_db || 0,
+              offset_sec: restoredAudio.offset_sec || 0,
+              trim_start: restoredAudio.trim_start || 0,
+              trim_end: restoredAudio.trim_end ?? null,
+              source_duration: restoredAudio.source_duration || tab.media.duration || 0,
+              cut_ranges: (restoredAudio.cut_ranges || []).map((c) => ({
+                start: c.start,
+                end: c.end,
+              })),
+              mix_sources: [],
+              mix_normalize: false,
+            },
+          }).catch(() => {});
+        } else {
+          await invoke('player_set_audio_playback_spec', {
+            spec: { mode: 'none', enabled: false },
+          }).catch(() => {});
+        }
       }
       await invoke('player_set_subtitle_track', { sid: restoredSid }).catch(() => {});
       await invoke('player_set_sub_delay', { seconds: activeSubTrack?.delay_sec ?? 0 }).catch(
@@ -778,51 +813,6 @@ export function App() {
       if (needsFullPlayerResync(prevActive, nextActive)) {
         await syncPlayerToTab(nextActive);
       } else if (nextActive?.media) {
-        if (nextActive.activePreviewMixId) {
-          const activeMix = nextActive.mixedTracks.find(
-            (m) => m.id === nextActive.activePreviewMixId
-          );
-          if (activeMix) {
-            const srcIds = resolveMixSourceIds(activeMix, nextActive.audioTracks);
-            const sources = srcIds
-              .map((id) => nextActive.audioTracks.find((tr) => tr.id === id))
-              .filter((tr): tr is EditableAudioTrack => Boolean(tr && tr.mpv_aid > 0))
-              .map((tr) => ({
-                mpv_aid: tr.mpv_aid,
-                gain_db: resolveMixGainDb(activeMix, tr),
-                offset_sec: tr.offset_sec || 0,
-              }));
-            if (sources.length >= 2) {
-              invoke('player_set_audio_mix', {
-                sources,
-                normalize: activeMix.normalize,
-              }).catch(() => {});
-            }
-          }
-        } else {
-          if (
-            prevActive &&
-            (nextActive.playerState.aid !== prevActive.playerState.aid ||
-              prevActive.activePreviewMixId)
-          ) {
-            invoke('player_set_audio_track', { aid: nextActive.playerState.aid }).catch(() => {});
-          }
-          const nextAudio = nextActive.audioTracks.find(
-            (a) => a.mpv_aid === nextActive.playerState.aid
-          );
-          const prevAudio = prevActive?.audioTracks.find(
-            (a) => a.mpv_aid === prevActive.playerState.aid
-          );
-          if (
-            (nextAudio?.offset_sec ?? 0) !== (prevAudio?.offset_sec ?? 0) ||
-            nextActive.playerState.aid !== prevActive?.playerState.aid ||
-            Boolean(prevActive?.activePreviewMixId)
-          ) {
-            invoke('player_set_audio_delay', { seconds: nextAudio?.offset_sec ?? 0 }).catch(
-              () => {}
-            );
-          }
-        }
         if (prevActive && nextActive.playerState.sid !== prevActive.playerState.sid) {
           invoke('player_set_subtitle_track', { sid: nextActive.playerState.sid }).catch(() => {});
         }
@@ -987,6 +977,7 @@ export function App() {
                     original_title: raw.title || '',
                     enabled: sa.enabled,
                     is_default: sa.is_default,
+                    gain_db: typeof sa.gain_db === 'number' ? sa.gain_db : 0,
                     source_duration: info.duration,
                     offset_sec: typeof sa.offset_sec === 'number' ? sa.offset_sec : 0,
                     trim_start: typeof sa.trim_start === 'number' ? sa.trim_start : 0,
@@ -1014,6 +1005,7 @@ export function App() {
                       original_title: extInfo.title || extInfo.file_name,
                       enabled: sa.enabled,
                       is_default: sa.is_default,
+                      gain_db: typeof sa.gain_db === 'number' ? sa.gain_db : 0,
                       source_duration: extInfo.duration || info.duration,
                       offset_sec: typeof sa.offset_sec === 'number' ? sa.offset_sec : 0,
                       trim_start: typeof sa.trim_start === 'number' ? sa.trim_start : 0,
@@ -1042,6 +1034,7 @@ export function App() {
                   original_title: tr.title || '',
                   enabled: true,
                   is_default: tr.is_default || i === 0,
+                  gain_db: 0,
                   source_duration: info.duration,
                   offset_sec: 0,
                   trim_start: 0,
@@ -1541,6 +1534,7 @@ export function App() {
           original_title: t.title || '',
           enabled: true,
           is_default: t.is_default || i === 0,
+          gain_db: 0,
           source_duration: info.duration,
           offset_sec: 0,
           trim_start: 0,
@@ -1705,9 +1699,19 @@ export function App() {
       if (skimRef.current.active) return;
       const curId = activeTabIdRef.current;
       if (!curId) return;
+      // Preserve React's authoritative aid/sid so 33ms time-pos ticks never clobber live track switches!
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === curId && t.media ? { ...t, playerState: ev.payload } : t
+          t.id === curId && t.media
+            ? {
+                ...t,
+                playerState: {
+                  ...ev.payload,
+                  aid: t.playerState.aid,
+                  sid: t.playerState.sid,
+                },
+              }
+            : t
         )
       );
     }).then((fn) => {
@@ -2064,7 +2068,7 @@ export function App() {
     }
   }, [media, activeTab.audioTracks, audioWaveforms]);
 
-  // Declarative real-time sync of active audio playback spec (handles uncheck mute, offset via AuxAudioCore, trim/cut silence gate & live mix!)
+  // Declarative real-time sync of active audio playback spec (handles uncheck mute, per-track gain, offset via AuxAudioCore, trim/cut silence gate & multi-aux live mix!)
   const activeAudioSpecJson = useMemo(() => {
     if (!media) return null;
     if (activeTab.activePreviewMixId) {
@@ -2075,9 +2079,15 @@ export function App() {
           .map((id) => activeTab.audioTracks.find((tr) => tr.id === id))
           .filter((tr): tr is EditableAudioTrack => Boolean(tr && tr.mpv_aid > 0))
           .map((tr) => ({
+            file_path: tr.source_kind === 'external' ? tr.file_path || '' : media.file_path,
             mpv_aid: tr.mpv_aid,
-            gain_db: resolveMixGainDb(mix, tr),
+            is_external: tr.source_kind === 'external',
+            gain_db: (tr.gain_db || 0) + resolveMixGainDb(mix, tr),
             offset_sec: tr.offset_sec || 0,
+            trim_start: tr.trim_start || 0,
+            trim_end: tr.trim_end ?? null,
+            source_duration: tr.source_duration || media.duration || 0,
+            cut_ranges: (tr.cut_ranges || []).map((c) => ({ start: c.start, end: c.end })),
           }));
         if (mixSources.length >= 2) {
           return JSON.stringify({
@@ -2103,6 +2113,7 @@ export function App() {
       mpv_aid: activeTrack.mpv_aid,
       is_external: activeTrack.source_kind === 'external',
       enabled: true,
+      gain_db: activeTrack.gain_db || 0,
       offset_sec: activeTrack.offset_sec || 0,
       trim_start: activeTrack.trim_start || 0,
       trim_end: activeTrack.trim_end ?? null,
@@ -2128,29 +2139,40 @@ export function App() {
       } catch {
         // ignore
       }
-    }, 60);
+    }, 20);
     return () => window.clearTimeout(timer);
   }, [media, isNativeReady, activeAudioSpecJson]);
 
   const applyMixToPlayer = useCallback(
     (mix: MixedAudioTrackConfig, trackList: EditableAudioTrack[]) => {
+      if (!media) return;
       const srcIds = resolveMixSourceIds(mix, trackList);
       const sources = srcIds
         .map((id) => trackList.find((tr) => tr.id === id))
         .filter((tr): tr is EditableAudioTrack => Boolean(tr && tr.mpv_aid > 0))
         .map((tr) => ({
+          file_path: tr.source_kind === 'external' ? tr.file_path || '' : media.file_path,
           mpv_aid: tr.mpv_aid,
-          gain_db: resolveMixGainDb(mix, tr),
+          is_external: tr.source_kind === 'external',
+          gain_db: (tr.gain_db || 0) + resolveMixGainDb(mix, tr),
           offset_sec: tr.offset_sec || 0,
+          trim_start: tr.trim_start || 0,
+          trim_end: tr.trim_end ?? null,
+          source_duration: tr.source_duration || media.duration || 0,
+          cut_ranges: (tr.cut_ranges || []).map((c) => ({ start: c.start, end: c.end })),
         }));
       if (sources.length >= 2) {
-        invoke('player_set_audio_mix', {
-          sources,
-          normalize: mix.normalize,
+        invoke('player_set_audio_playback_spec', {
+          spec: {
+            mode: 'mix',
+            enabled: true,
+            mix_sources: sources,
+            mix_normalize: mix.normalize,
+          },
         }).catch(() => {});
       }
     },
-    []
+    [media]
   );
 
   const handleSelectPreviewAudio = useCallback(
@@ -2617,6 +2639,7 @@ export function App() {
         original_title: info.title || info.file_name,
         enabled: true,
         is_default: false,
+        gain_db: 0,
         source_duration: info.duration || duration,
         offset_sec: 0,
         trim_start: 0,
@@ -3408,6 +3431,7 @@ export function App() {
             title: t.title.trim() || `音轨 ${t.audio_index + 1}`,
             language: t.language.trim() || null,
             is_default: t.is_default,
+            gain_db: caps.supportsAudioEdit ? t.gain_db || 0 : 0,
             offset_sec: caps.supportsAudioEdit ? t.offset_sec || 0 : 0,
             trim_start: caps.supportsAudioEdit ? t.trim_start || 0 : 0,
             trim_end: caps.supportsAudioEdit ? t.trim_end ?? null : null,
@@ -3424,6 +3448,7 @@ export function App() {
                 title: t.title.trim() || '外部音轨',
                 language: t.language.trim() || null,
                 is_default: t.is_default,
+                gain_db: t.gain_db || 0,
                 offset_sec: t.offset_sec || 0,
                 trim_start: t.trim_start || 0,
                 trim_end: t.trim_end ?? null,
@@ -3443,7 +3468,7 @@ export function App() {
                     source_kind: tr.source_kind,
                     audio_index: tr.source_kind === 'internal' ? tr.audio_index : null,
                     file_path: tr.source_kind === 'external' ? tr.file_path ?? null : null,
-                    gain_db: resolveMixGainDb(m, tr),
+                    gain_db: (tr.gain_db || 0) + resolveMixGainDb(m, tr),
                     offset_sec: tr.offset_sec || 0,
                     trim_start: tr.trim_start || 0,
                     trim_end: tr.trim_end ?? null,
@@ -3558,6 +3583,7 @@ export function App() {
             title: tr.title.trim() || `音轨 ${tr.audio_index + 1}`,
             language: tr.language.trim() || null,
             is_default: tr.is_default,
+            gain_db: caps.supportsAudioEdit ? tr.gain_db || 0 : 0,
             offset_sec: caps.supportsAudioEdit ? tr.offset_sec || 0 : 0,
             trim_start: caps.supportsAudioEdit ? tr.trim_start || 0 : 0,
             trim_end: caps.supportsAudioEdit ? tr.trim_end ?? null : null,
@@ -3574,6 +3600,7 @@ export function App() {
                 title: tr.title.trim() || '外部音轨',
                 language: tr.language.trim() || null,
                 is_default: tr.is_default,
+                gain_db: tr.gain_db || 0,
                 offset_sec: tr.offset_sec || 0,
                 trim_start: tr.trim_start || 0,
                 trim_end: tr.trim_end ?? null,
@@ -3593,7 +3620,7 @@ export function App() {
                     source_kind: tr.source_kind,
                     audio_index: tr.source_kind === 'internal' ? tr.audio_index : null,
                     file_path: tr.source_kind === 'external' ? tr.file_path ?? null : null,
-                    gain_db: resolveMixGainDb(m, tr),
+                    gain_db: (tr.gain_db || 0) + resolveMixGainDb(m, tr),
                     offset_sec: tr.offset_sec || 0,
                     trim_start: tr.trim_start || 0,
                     trim_end: tr.trim_end ?? null,

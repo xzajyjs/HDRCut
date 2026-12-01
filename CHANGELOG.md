@@ -7,6 +7,26 @@ This project follows Semantic Versioning:
 
 ---
 
+## [1.8.2] - 2026-12-01
+
+### English
+- **Per-Track Independent Volume / Gain Control (`-24dB` to `+12dB`)**:
+  - Added an individual volume/gain slider with dB readout and 1-click `0dB` reset directly on every internal and external audio track card, applied in real time during live auditioning (`mpv` `af=volume`), mixed-track playback, `.hdrcut` project saves, and both Lossless and Advanced Export (untouched `0dB` tracks still preserve strict zero re-encode `-c:a copy`).
+- **Instant Live Audio Track Switching During Playback**:
+  - Fixed a 33ms `mpv-state` race condition where switching between audio tracks or mixed tracks while the video was actively playing could get overwritten back to the previous track. Track switching during playback is now immediate and seamless.
+- **Fixed Silent Mixed-Track Preview After Shifting Source Tracks**:
+  - Upgraded live mixed-track playback from single-demuxer `lavfi-complex` to a dedicated multi-`AuxAudioCore` (`vid=no, vo=null`) engine — one independent audio-only handle per mix source — so moving, trimming, or independently cutting any internal or external source track inside a mixed track plays smoothly in exact sync without ever dropping sound or stalling video.
+
+### 中文
+- **每条音轨支持独立调节音量（`-24dB` ~ `+12dB`）**：
+  - 在音轨面板中为每条内封/外挂音轨新增独立音量增益滑块与一键归零按钮，实时试听（`af=volume`）、混合音轨试听、`.hdrcut` 项目保存以及无损/进阶导出全部生效（未调音量的 `0dB` 音轨仍 100% 保持 `-c:a copy` 零重编码）。
+- **支持播放过程中实时无缝切换音轨试听**：
+  - 修复视频正在播放时 33ms 周期状态回传覆盖用户刚切换的 `aid`/`sid` 导致无法实时切换试听的竞态 Bug，现在播放过程中点击任意音轨或混合音轨即可瞬间切换出声。
+- **修复移动混合音轨源轨后无法预览声音的 Bug**：
+  - 将混合音轨实时预览升级为多路独立纯音频引擎（每条源音轨独立 `vid=no` 音频解码实例），彻底解决源音轨拖动偏移、首尾裁剪或与外挂音轨混音时无声或卡顿的问题，任意移动后均可精准同步试听。
+
+---
+
 ## [1.8.1] - 2026-12-01
 
 ### English

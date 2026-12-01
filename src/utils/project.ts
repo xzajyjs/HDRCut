@@ -46,6 +46,7 @@ export function serializeProject(
       language: a.language,
       enabled: a.enabled,
       is_default: a.is_default,
+      gain_db: a.gain_db || 0,
       offset_sec: a.offset_sec || 0,
       trim_start: a.trim_start || 0,
       trim_end: a.trim_end ?? null,
