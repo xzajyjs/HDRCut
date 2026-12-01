@@ -7,6 +7,22 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.0.2] - 2026-12-01
+
+### English
+- **Fixed Over-Aggressive Backward Object Tracking (Zero Jumping to Unrelated Objects)**:
+  - Tightened backward tracking (`bidirectional` reverse pass) with strict IoU overlap (`>= 0.35`) and original-anchor RGB appearance Re-ID (`>= 0.58`), eliminating cross-object jumping onto neighboring cars/people in crowded scenes.
+  - Stopped overwriting `VitTrack`'s reference template during backward tracking so the tracker never morphs onto another object, and added **YOLO-Miss Verification** (automatically stopping and trimming back to the last verified frame after 2 consecutive misses).
+  - Added per-frame original-anchor appearance drift checks, abrupt 1-frame teleport/scale-jump rejection, stricter backward exit/scene-cut thresholds, and two-stage frame-accurate seeking on reverse decode chunks.
+
+### 中文
+- **修复双向追踪中「向前追溯入画」过于激进、容易跳框遮挡其他物体的问题**：
+  - 收紧向前追溯阶段的 YOLO 融合重锁条件（强制要求高 IoU 重叠 `>= 0.35` 且与原始锚点目标外观相似度 `>= 0.58`，移除跨距跳框），杜绝在密集车流/人群中跳到相邻其他物体上。
+  - 向前追溯过程不再覆盖 `VitTrack` 原始模板（防止模板被其他物体污染），并新增 **YOLO 缺失验证终止机制**（连续 2 次核验未检测到同目标立即停止并自动回裁至最后一次确认帧，彻底消除尾部误遮挡）。
+  - 新增逐帧原始外观漂移校验、单帧突变跳框/骤缩放拦截、更灵敏的向前出画与镜头切换判定，以及倒序分片解码的双阶段精确寻帧（消除 5 秒分片边界跳帧）。
+
+---
+
 ## [2.0.1] - 2026-12-01
 
 ### English

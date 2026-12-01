@@ -728,7 +728,32 @@ fn hist_similarity(a: &[f32; 64], b: &[f32; 64]) -> f64 {
     s.clamp(0.0, 1.0)
 }
 
+/// Check whether a frame-to-frame box transition represents an implausible teleport or sudden jump
+/// onto a different object.
+fn is_abrupt_box_jump(prev: NormalizedBox, cur: NormalizedBox, strict: bool) -> bool {
+    let pcx = prev.x + prev.w * 0.5;
+    let pcy = prev.y + prev.h * 0.5;
+    let ccx = cur.x + cur.w * 0.5;
+    let ccy = cur.y + cur.h * 0.5;
+    let shift = (pcx - ccx).hypot(pcy - ccy);
+    let max_shift = if strict { 0.18 } else { 0.28 };
+    if shift > max_shift && prev.iou(cur) < 0.12 {
+        return true;
+    }
+    let pa = (prev.w * prev.h).max(1e-5);
+    let ca = (cur.w * cur.h).max(1e-5);
+    let ratio = ca / pa;
+    if strict {
+        ratio > 2.2 || ratio < 0.40
+    } else {
+        ratio > 3.0 || ratio < 0.25
+    }
+}
+
 /// Attempt Hybrid YOLO + Appearance Re-ID re-anchoring on the current frame.
+/// In `strict_mode` (used for backward tracking), enforces tight IoU + strong appearance similarity
+/// against the original anchor and NEVER overwrites the template so it cannot jump onto neighboring objects.
+#[allow(clippy::too_many_arguments)]
 fn try_yolo_reanchor(
     det_plan: &TractRunnable,
     frame_rgb: &[u8],
@@ -737,11 +762,23 @@ fn try_yolo_reanchor(
     target_class_id: usize,
     target_hist: &[f32; 64],
     vit_box: NormalizedBox,
+    vit_score: f64,
+    strict_mode: bool,
 ) -> Option<(NormalizedBox, f64, bool)> {
-    let lb = letterbox_rgb_640(frame_rgb, work_w, work_h);
-    let dets = run_yolo11_with_plan(det_plan, &lb, work_w as f64, work_h as f64, 0.22).ok()?;
+    // Do not resurrect an already-dead track onto a nearby unrelated object
+    let min_vit = if strict_mode { 0.24 } else { 0.18 };
+    if vit_score < min_vit {
+        return None;
+    }
 
-    let mut best: Option<(NormalizedBox, f64, f64, f64)> = None;
+    let lb = letterbox_rgb_640(frame_rgb, work_w, work_h);
+    let min_det_conf = if strict_mode { 0.30 } else { 0.24 };
+    let dets = run_yolo11_with_plan(det_plan, &lb, work_w as f64, work_h as f64, min_det_conf).ok()?;
+
+    let min_iou = if strict_mode { 0.35 } else { 0.25 };
+    let min_sim = if strict_mode { 0.58 } else { 0.48 };
+
+    let mut best: Option<(NormalizedBox, f64, f64, f64, f64)> = None;
     for d in dets {
         if d.class_id != target_class_id {
             continue;
@@ -753,40 +790,40 @@ fn try_yolo_reanchor(
             h: d.h,
         };
         let iou = vit_box.iou(db);
-        // Check either direct overlap or close center distance (to recover from momentary fast motion)
-        let vcx = vit_box.x + vit_box.w * 0.5;
-        let vcy = vit_box.y + vit_box.h * 0.5;
-        let dcx = db.x + db.w * 0.5;
-        let dcy = db.y + db.h * 0.5;
-        let dist = ((vcx - dcx).powi(2) + (vcy - dcy).powi(2)).sqrt();
-        let max_dist = (vit_box.w.hypot(vit_box.h) * 0.65).max(0.12);
-        if iou < 0.18 && dist > max_dist {
+        if iou < min_iou {
             continue;
         }
 
         let cand_hist = compute_box_appearance_hist(frame_rgb, work_w, work_h, db);
         let sim = hist_similarity(target_hist, &cand_hist);
-        if sim < 0.42 && iou < 0.45 {
+        if sim < min_sim {
             continue;
         }
 
-        let combined = 0.52 * iou + 0.33 * sim + 0.15 * d.confidence;
+        let combined = 0.50 * iou + 0.35 * sim + 0.15 * d.confidence;
         if best.map(|b| combined > b.1).unwrap_or(true) {
-            best = Some((db, combined, iou, d.confidence));
+            best = Some((db, combined, iou, d.confidence, sim));
         }
     }
 
-    best.map(|(det_box, _comb, iou, conf)| {
-        // Blend VitTrack smoothly into YOLO's crisp silhouette
+    best.map(|(det_box, _comb, iou, conf, sim)| {
+        let blend_w = if strict_mode { 0.55 } else { 0.68 };
         let blended = NormalizedBox {
-            x: vit_box.x * 0.30 + det_box.x * 0.70,
-            y: vit_box.y * 0.30 + det_box.y * 0.70,
-            w: vit_box.w * 0.30 + det_box.w * 0.70,
-            h: vit_box.h * 0.30 + det_box.h * 0.70,
+            x: vit_box.x * (1.0 - blend_w) + det_box.x * blend_w,
+            y: vit_box.y * (1.0 - blend_w) + det_box.y * blend_w,
+            w: vit_box.w * (1.0 - blend_w) + det_box.w * blend_w,
+            h: vit_box.h * (1.0 - blend_w) + det_box.h * blend_w,
         }
         .clamped();
-        let refresh_template = conf >= 0.52 && iou >= 0.40;
-        (blended, conf.max(0.75), refresh_template)
+        // Never overwrite template in strict (backward) mode; only refresh forward under ultra-high confidence
+        let refresh_template =
+            !strict_mode && vit_score >= 0.50 && conf >= 0.62 && iou >= 0.52 && sim >= 0.68;
+        let fused_score = if strict_mode {
+            (vit_score * 0.55 + conf * 0.45).min(conf)
+        } else {
+            (vit_score * 0.4 + conf * 0.6).max(vit_score)
+        };
+        (blended, fused_score, refresh_template)
     })
 }
 
@@ -912,7 +949,7 @@ fn compute_frame_signature(rgb: &[u8], w: usize, h: usize) -> FrameSignature {
     FrameSignature { hist, luma }
 }
 
-fn is_scene_cut(prev: &FrameSignature, cur: &FrameSignature) -> bool {
+fn is_scene_cut(prev: &FrameSignature, cur: &FrameSignature, strict: bool) -> bool {
     let mut hist_l1 = 0.0_f32;
     for i in 0..64 {
         hist_l1 += (prev.hist[i] - cur.hist[i]).abs();
@@ -922,8 +959,11 @@ fn is_scene_cut(prev: &FrameSignature, cur: &FrameSignature) -> bool {
         luma_sad += (prev.luma[i] - cur.luma[i]).abs();
     }
     luma_sad /= 144.0;
-    // Histogram L1 is in [0, 2]; >0.65 with noticeable luma jump reliably flags shot cuts without false positives on fast pans
-    (hist_l1 > 0.65 && luma_sad > 26.0) || luma_sad > 62.0
+    if strict {
+        (hist_l1 > 0.50 && luma_sad > 20.0) || luma_sad > 50.0
+    } else {
+        (hist_l1 > 0.65 && luma_sad > 26.0) || luma_sad > 62.0
+    }
 }
 
 fn compute_working_dims(video_w: u32, video_h: u32, max_work_w: u32) -> (usize, usize) {
@@ -936,7 +976,8 @@ fn compute_working_dims(video_w: u32, video_h: u32, max_work_w: u32) -> (usize, 
     (w, h)
 }
 
-/// Decode a finite segment `[start_sec, start_sec + dur_sec]` into raw RGB24 frames of `(work_w, work_h)` at `fps`.
+/// Decode a finite segment `[start_sec, start_sec + dur_sec]` into raw RGB24 frames of `(work_w, work_h)` at `fps`
+/// using two-stage accurate seeking so chunk boundaries align cleanly with zero keyframe jump.
 async fn decode_rgb_chunk(
     ffmpeg: &Path,
     input_path: &str,
@@ -948,31 +989,42 @@ async fn decode_rgb_chunk(
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<Vec<(f64, Vec<u8>)>, String> {
+    let safe_start = start_sec.max(0.0);
+    let fast_seek = (safe_start - 1.5).max(0.0);
+    let fine_seek = (safe_start - fast_seek).max(0.0);
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    if fast_seek > 0.01 {
+        args.extend(["-ss".into(), format!("{fast_seek:.6}")]);
+    }
+    args.extend(["-i".into(), input_path.to_string()]);
+    if fine_seek > 0.001 {
+        args.extend(["-ss".into(), format!("{fine_seek:.6}")]);
+    }
+    args.extend([
+        "-t".into(),
+        format!("{:.6}", dur_sec.max(0.05)),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-vf".into(),
+        format!("fps={fps:.4},scale={work_w}:{work_h}:flags=bilinear"),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "pipe:1".into(),
+    ]);
+
     let mut cmd = Command::new(ffmpeg);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-ss",
-        &format!("{:.6}", start_sec.max(0.0)),
-        "-t",
-        &format!("{:.6}", dur_sec.max(0.05)),
-        "-i",
-        input_path,
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        &format!("fps={fps:.4},scale={work_w}:{work_h}:flags=bilinear"),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
 
     #[cfg(target_os = "windows")]
     {
@@ -1215,7 +1267,7 @@ pub async fn track_object(
         let cur_sig = compute_frame_signature(&buf, work_w, work_h);
         if req.stop_on_scene_cut {
             if let Some(ref ps) = prev_sig {
-                if is_scene_cut(ps, &cur_sig) {
+                if is_scene_cut(ps, &cur_sig, false) {
                     stop_reason_fwd = "scene_cut".to_string();
                     let _ = child.kill().await;
                     break;
@@ -1233,10 +1285,10 @@ pub async fn track_object(
                 (&detector_plan, target_class_id, &target_hist)
             {
                 if let Some((re_box, re_conf, refresh)) =
-                    try_yolo_reanchor(dp, &buf, work_w, work_h, cls_id, th, box_norm)
+                    try_yolo_reanchor(dp, &buf, work_w, work_h, cls_id, th, box_norm, score, false)
                 {
                     box_norm = re_box;
-                    score = score.max(re_conf);
+                    score = re_conf;
                     trk.reanchor(&buf, re_box, refresh);
                 }
             }
@@ -1327,7 +1379,9 @@ pub async fn track_object(
     }
 
     // -----------------------------------------------------------------------
-    // 2. BACKWARD PASS (optional, chunked reverse windows from anchor_time -> 0)
+    // 2. BACKWARD PASS (conservative reverse windows from anchor_time -> 0)
+    //    Uses stricter score, appearance Re-ID, YOLO-miss termination, and
+    //    anti-teleport guards so backward tracking NEVER jumps onto unrelated objects!
     // -----------------------------------------------------------------------
     let mut backward_kfs: Vec<MosaicKeyframe> = Vec::new();
     let mut stop_reason_bwd: Option<String> = None;
@@ -1336,8 +1390,19 @@ pub async fn track_object(
         if let Some(ref anchor_buf) = anchor_rgb {
             let mut bwd_tracker = VitTracker::new(plan.clone(), anchor_buf, work_w, work_h, init_box)?;
             let mut bwd_prev_sig = compute_frame_signature(anchor_buf, work_w, work_h);
+            let mut bwd_prev_box = init_box;
             let mut bwd_lost_streak = 0usize;
+            let mut bwd_yolo_miss_streak = 0usize;
+            let mut last_verified_bwd_len = 0usize;
             let mut bwd_idx = 0usize;
+            let bwd_score_thresh = (score_thresh + 0.10).max(0.38);
+            let bwd_max_lost_streak = 3usize;
+            // Verify YOLO slightly more frequently backward when a detector is active
+            let bwd_reanchor_interval = if reanchor_interval > 0 {
+                reanchor_interval.min(6)
+            } else {
+                0
+            };
             let mut cursor_end = anchor_time;
             let min_time = (anchor_time - max_dur).max(0.0);
             let chunk_len = 5.0_f64;
@@ -1372,7 +1437,7 @@ pub async fn track_object(
                     total_frames += 1;
 
                     let cur_sig = compute_frame_signature(&frame_buf, work_w, work_h);
-                    if req.stop_on_scene_cut && is_scene_cut(&bwd_prev_sig, &cur_sig) {
+                    if req.stop_on_scene_cut && is_scene_cut(&bwd_prev_sig, &cur_sig, true) {
                         stop_bwd = "scene_cut".to_string();
                         done_bwd = true;
                         break;
@@ -1381,11 +1446,27 @@ pub async fn track_object(
 
                     let (mut box_norm, mut score, in_bounds_ratio) = bwd_tracker.update(&frame_buf)?;
                     bwd_idx += 1;
-                    if reanchor_interval > 0 && bwd_idx % reanchor_interval == 0 {
+
+                    // Reject implausible 1-frame teleport / jump onto another object
+                    let jumped = is_abrupt_box_jump(bwd_prev_box, box_norm, true);
+
+                    // Verify visual appearance continuity against the ORIGINAL anchor object
+                    let app_sim = target_hist
+                        .as_ref()
+                        .map(|th| {
+                            let ch = compute_box_appearance_hist(&frame_buf, work_w, work_h, box_norm);
+                            hist_similarity(th, &ch)
+                        })
+                        .unwrap_or(1.0);
+
+                    // Periodic strict YOLO verification: confirms the SAME object still exists here
+                    // and terminates cleanly after 2 misses instead of clinging to background/other objects!
+                    let mut yolo_confirmed_miss = false;
+                    if bwd_reanchor_interval > 0 && bwd_idx % bwd_reanchor_interval == 0 {
                         if let (Some(ref dp), Some(cls_id), Some(ref th)) =
                             (&detector_plan, target_class_id, &target_hist)
                         {
-                            if let Some((re_box, re_conf, refresh)) = try_yolo_reanchor(
+                            if let Some((re_box, re_conf, _refresh)) = try_yolo_reanchor(
                                 dp,
                                 &frame_buf,
                                 work_w,
@@ -1393,27 +1474,47 @@ pub async fn track_object(
                                 cls_id,
                                 th,
                                 box_norm,
+                                score,
+                                true,
                             ) {
                                 box_norm = re_box;
-                                score = score.max(re_conf);
-                                bwd_tracker.reanchor(&frame_buf, re_box, refresh);
+                                score = re_conf;
+                                bwd_tracker.reanchor(&frame_buf, re_box, false);
+                                bwd_yolo_miss_streak = 0;
+                                last_verified_bwd_len = backward_kfs.len() + 1;
+                            } else {
+                                bwd_yolo_miss_streak += 1;
+                                if bwd_yolo_miss_streak >= 2 {
+                                    yolo_confirmed_miss = true;
+                                }
                             }
                         }
                     }
-                    let cur_area = box_norm.w * box_norm.h;
-                    let exited = in_bounds_ratio < 0.22
-                        || (cur_area < init_area * 0.10
-                            && (box_norm.x <= 0.015
-                                || box_norm.y <= 0.015
-                                || box_norm.x + box_norm.w >= 0.985
-                                || box_norm.y + box_norm.h >= 0.985));
 
-                    if score < score_thresh || exited {
+                    if yolo_confirmed_miss {
+                        // Trim back to the last YOLO-verified position so zero drift frames remain!
+                        backward_kfs.truncate(last_verified_bwd_len);
+                        stop_bwd = "lost_target".to_string();
+                        done_bwd = true;
+                        break;
+                    }
+
+                    let cur_area = box_norm.w * box_norm.h;
+                    let touches_edge = box_norm.x <= 0.02
+                        || box_norm.y <= 0.02
+                        || box_norm.x + box_norm.w >= 0.98
+                        || box_norm.y + box_norm.h >= 0.98;
+                    let exited = in_bounds_ratio < 0.32
+                        || (cur_area < init_area * 0.14 && touches_edge)
+                        || (touches_edge && score < bwd_score_thresh + 0.08);
+                    let appearance_drifted = app_sim < 0.46;
+
+                    if score < bwd_score_thresh || exited || jumped || appearance_drifted {
                         bwd_lost_streak += 1;
-                        if bwd_lost_streak >= max_lost_streak {
+                        if bwd_lost_streak >= bwd_max_lost_streak || jumped {
                             while backward_kfs
                                 .last()
-                                .map(|k| k.confidence < score_thresh)
+                                .map(|k| k.confidence < bwd_score_thresh)
                                 .unwrap_or(false)
                             {
                                 backward_kfs.pop();
@@ -1433,12 +1534,13 @@ pub async fn track_object(
                                 y: last.y,
                                 w: last.w,
                                 h: last.h,
-                                confidence: score,
+                                confidence: score.min(bwd_score_thresh - 0.01),
                                 is_manual: false,
                             });
                         }
                     } else {
                         bwd_lost_streak = 0;
+                        bwd_prev_box = box_norm;
                         backward_kfs.push(MosaicKeyframe {
                             time: t,
                             x: box_norm.x,
@@ -1448,6 +1550,9 @@ pub async fn track_object(
                             confidence: score,
                             is_manual: false,
                         });
+                        if detector_plan.is_none() || target_class_id.is_none() {
+                            last_verified_bwd_len = backward_kfs.len();
+                        }
                     }
 
                     if total_frames % 5 == 0 {
@@ -1473,7 +1578,7 @@ pub async fn track_object(
 
             while backward_kfs
                 .last()
-                .map(|k| k.confidence < score_thresh)
+                .map(|k| k.confidence < bwd_score_thresh)
                 .unwrap_or(false)
             {
                 backward_kfs.pop();
@@ -1540,8 +1645,21 @@ mod tests {
         let s2 = compute_frame_signature(&dark_slightly_moved, w, h);
         let s3 = compute_frame_signature(&bright, w, h);
 
-        assert!(!is_scene_cut(&s1, &s2), "small motion should not trigger scene cut");
-        assert!(is_scene_cut(&s1, &s3), "abrupt shot change must trigger scene cut");
+        assert!(!is_scene_cut(&s1, &s2, false), "small motion should not trigger scene cut");
+        assert!(is_scene_cut(&s1, &s3, false), "abrupt shot change must trigger scene cut");
+        assert!(is_scene_cut(&s1, &s3, true), "strict backward scene cut must trigger");
+    }
+
+    #[test]
+    fn test_abrupt_box_jump_guard() {
+        let a = NormalizedBox { x: 0.2, y: 0.3, w: 0.15, h: 0.2 };
+        let smooth_step = NormalizedBox { x: 0.22, y: 0.31, w: 0.15, h: 0.2 };
+        let teleport_other_car = NormalizedBox { x: 0.65, y: 0.32, w: 0.15, h: 0.2 };
+        let sudden_scale_blowup = NormalizedBox { x: 0.15, y: 0.2, w: 0.35, h: 0.45 };
+
+        assert!(!is_abrupt_box_jump(a, smooth_step, true));
+        assert!(is_abrupt_box_jump(a, teleport_other_car, true));
+        assert!(is_abrupt_box_jump(a, sudden_scale_blowup, true));
     }
 
     #[test]
