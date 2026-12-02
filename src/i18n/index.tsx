@@ -603,6 +603,8 @@ const zh = {
   'mosaic.trackerCoreReady': 'VitTrack 视觉追踪核心（~0.7 MB）已就绪',
   'mosaic.trackerCoreMissing': 'VitTrack 视觉追踪核心（~0.7 MB，下载任一档位自动附带）',
   'mosaic.close': '完成',
+  'mosaic.renamePlaceholder': '输入打码块名称...',
+  'mosaic.renameTitle': '点击重命名此打码块',
 } as const;
 
 export type TranslationKey = keyof typeof zh;
@@ -1195,6 +1197,8 @@ const en: Record<TranslationKey, string> = {
   'mosaic.trackerCoreReady': 'VitTrack visual motion core (~0.7 MB) ready',
   'mosaic.trackerCoreMissing': 'VitTrack visual motion core (~0.7 MB, auto-included with any download)',
   'mosaic.close': 'Done',
+  'mosaic.renamePlaceholder': 'Enter mosaic name...',
+  'mosaic.renameTitle': 'Click to rename this mosaic block',
 };
 
 const DICTIONARIES: Record<Locale, Record<TranslationKey, string>> = { zh, en };

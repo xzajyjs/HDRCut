@@ -7,6 +7,26 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.0.3] - 2026-12-02
+
+### English
+- **Real GPU 2D Gaussian Blur & Real Pixelation Live Preview in `libmpv`**:
+  - Added a 2-pass separable OpenGL 3.2 Core GPU post-processor (`GL_RGBA16F` HDR-preserving FBO) inside `mpv_mac_gl.rs` so **Gaussian Blur**, **Pixelate**, **Solid Bar**, **Ellipse/Rect**, and **Edge Feather** render **real pixel-level blur and mosaic directly on live 4K HDR playback at 60 FPS** — completely eliminating the previous translucent gray preview box that showed sharp details behind it.
+  - Strengthened and aligned the Gaussian Blur radius curve across live preview, frame-adjustment Canvas, and 8-bit/10-bit HDR export for 1:1 WYSIWYG parity, and made Windows OSD blur preview opaque.
+- **UI Polish in Dynamic Mosaic Panel**:
+  - Fixed the **AI Detect Objects** button hover animation glitch by replacing `bg-gradient-to-r` + `transition-all` with clean non-scaling `transition-colors` matching **Draw Box** (border color highlight only).
+  - Added direct inline renaming (pencil button & double-click) on **every mosaic track card** as well as a clearly marked editable name field with pencil icon in the selected track inspector.
+
+### 中文
+- **升级原生播放器为真 GPU 像素级高斯模糊与实时马赛克预览**：
+  - 在 `mpv_mac_gl.rs` 内置 OpenGL 3.2 Core 双通道可分离 2D 高斯模糊与像素化 GPU 后处理管线（支持 `GL_RGBA16F` 浮点 HDR 无损直通），实时播放与暂停调参时直接对真实视频像素执行 **真 625-tap 高斯模糊 / 真像素马赛克 / 椭圆羽化 / 纯色遮挡**，彻底解决此前选择「高斯模糊」时半透明灰框仍能透视看到背后清晰画面的问题。
+  - 统一并增强了实时预览、微调画布与 8-bit/10-bit HDR 导出的高斯模糊强度曲线（所见即所得），同时优化 Windows 端模糊预览遮挡不透明度。
+- **动态打码面板交互优化**：
+  - 修复 **「AI 识别物体」** 按钮鼠标悬停时的渐变闪烁/形变抽动，改为与 **「手动框选」** 一致的稳定 `transition-colors` 边框高亮效果。
+  - 为 **每一条打码块卡片** 增加直观的手动重命名入口（点击铅笔图标或双击名称即可行内编辑，支持回车确认），并在下方详情区名称输入框增加清晰铅笔标识与占位提示。
+
+---
+
 ## [2.0.2] - 2026-12-01
 
 ### English

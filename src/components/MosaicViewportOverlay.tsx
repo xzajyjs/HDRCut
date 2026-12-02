@@ -193,8 +193,8 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
       ctx.fillRect(bx - 10, by - 10, bw + 20, bh + 20);
     } else if (previewStyle.style === 'blur') {
       const blurPx = Math.max(
-        3,
-        Math.round(Math.min(cw, ch) * (0.005 + (previewStyle.intensity / 100) * 0.032))
+        6,
+        Math.round(Math.min(cw, ch) * (0.012 + (previewStyle.intensity / 100) * 0.048))
       );
       ctx.filter = `blur(${blurPx}px)`;
       ctx.drawImage(img, 0, 0, cw, ch);

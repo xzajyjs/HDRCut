@@ -553,6 +553,8 @@ impl MpvPlayer {
             self.main_muted.clone(),
             self.mosaic_tracks.clone(),
             self.selected_mosaic_id.clone(),
+            #[cfg(target_os = "macos")]
+            mac_renderer.clone(),
         );
 
         let mut guard = self.core.lock();
@@ -582,8 +584,29 @@ impl MpvPlayer {
         let cur_t = self.last_state.lock().time_pos;
         let guard = self.core.lock();
         if let Some(c) = guard.as_ref() {
-            let mut dummy = String::new();
-            update_mosaic_osd_overlay(&c.lib, c.handle, &tracks, selected_id.as_deref(), cur_t, &mut dummy);
+            #[cfg(target_os = "macos")]
+            {
+                let boxes = build_live_mosaic_boxes(
+                    &c.lib,
+                    c.handle,
+                    &tracks,
+                    selected_id.as_deref(),
+                    cur_t,
+                );
+                c.mac_renderer.set_live_mosaics(boxes);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut dummy = String::new();
+                update_mosaic_osd_overlay(
+                    &c.lib,
+                    c.handle,
+                    &tracks,
+                    selected_id.as_deref(),
+                    cur_t,
+                    &mut dummy,
+                );
+            }
         }
     }
 
@@ -1273,6 +1296,67 @@ fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle, String> {
     Ok(handle)
 }
 
+#[cfg(target_os = "macos")]
+fn build_live_mosaic_boxes(
+    lib: &LibMpv,
+    handle: MpvHandle,
+    tracks: &[crate::mosaic::MosaicTrack],
+    selected_id: Option<&str>,
+    cur_t: f64,
+) -> Vec<crate::mpv_mac_gl::LiveMosaicBox> {
+    let active: Vec<(&crate::mosaic::MosaicTrack, crate::mosaic::NormalizedBox)> = tracks
+        .iter()
+        .filter_map(|t| t.sample_box(cur_t).map(|b| (t, b)))
+        .collect();
+    if active.is_empty() {
+        return Vec::new();
+    }
+
+    let osd_w = lib.get_prop_i64(handle, "osd-width").unwrap_or(1280).max(16) as f64;
+    let osd_h = lib.get_prop_i64(handle, "osd-height").unwrap_or(720).max(16) as f64;
+    let vid_w = lib.get_prop_f64(handle, "video-params/dw").unwrap_or(osd_w).max(1.0);
+    let vid_h = lib.get_prop_f64(handle, "video-params/dh").unwrap_or(osd_h).max(1.0);
+
+    let scale = (osd_w / vid_w).min(osd_h / vid_h);
+    let draw_w = vid_w * scale;
+    let draw_h = vid_h * scale;
+    let off_x = (osd_w - draw_w) * 0.5;
+    let off_y = (osd_h - draw_h) * 0.5;
+
+    active
+        .into_iter()
+        .take(crate::mpv_mac_gl::MAX_LIVE_MOSAICS)
+        .map(|(track, b)| {
+            let x1 = ((off_x + b.x * draw_w) / osd_w).clamp(0.0, 1.0) as f32;
+            let y1 = ((off_y + b.y * draw_h) / osd_h).clamp(0.0, 1.0) as f32;
+            let x2 = ((off_x + (b.x + b.w) * draw_w) / osd_w).clamp(0.0, 1.0) as f32;
+            let y2 = ((off_y + (b.y + b.h) * draw_h) / osd_h).clamp(0.0, 1.0) as f32;
+            let style = match track.style.as_str() {
+                "blur" => 1,
+                "solid" => 2,
+                _ => 0,
+            };
+            let shape = if track.shape == "ellipse" { 1 } else { 0 };
+            let (sr, sg, sb) = track.parse_solid_rgb();
+            crate::mpv_mac_gl::LiveMosaicBox {
+                x1,
+                y1,
+                x2,
+                y2,
+                style,
+                shape,
+                intensity: (track.intensity / 100.0).clamp(0.0, 1.0) as f32,
+                feather: (track.feather / 100.0).clamp(0.0, 1.0) as f32,
+                r: sr as f32 / 255.0,
+                g: sg as f32 / 255.0,
+                b: sb as f32 / 255.0,
+                selected: if selected_id == Some(track.id.as_str()) { 1 } else { 0 },
+            }
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn ass_ellipse_path(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
     let cx = (x1 + x2) * 0.5;
     let cy = (y1 + y2) * 0.5;
@@ -1290,6 +1374,7 @@ fn ass_ellipse_path(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
     )
 }
 
+#[cfg(not(target_os = "macos"))]
 fn ass_rect_path(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
     format!(
         "m {:.0} {:.0} l {:.0} {:.0} {:.0} {:.0} {:.0} {:.0}",
@@ -1299,6 +1384,7 @@ fn ass_rect_path(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
 
 /// Render live moving mosaic preview directly onto mpv's GPU OSD layer without breaking
 /// hardware decoding or 10-bit HDR passthrough!
+#[cfg(not(target_os = "macos"))]
 fn update_mosaic_osd_overlay(
     lib: &LibMpv,
     handle: MpvHandle,
@@ -1357,9 +1443,9 @@ fn update_mosaic_osd_overlay(
                 ));
             }
             "blur" => {
-                let extra_blur = (blur_px + ((track.intensity / 100.0) * 14.0).round() as i32).max(4);
+                let extra_blur = (blur_px + ((track.intensity / 100.0) * 18.0).round() as i32).max(6);
                 lines.push(format!(
-                    "{{\\an7\\pos(0,0)\\bord0\\shad0\\blur{extra_blur}\\1c&H322C28&\\1a&H18&\\p1}}{shape_draw}"
+                    "{{\\an7\\pos(0,0)\\bord0\\shad0\\blur{extra_blur}\\1c&H2A2622&\\1a&H02&\\p1}}{shape_draw}"
                 ));
             }
             _ => {
@@ -1448,10 +1534,12 @@ fn spawn_event_loop(
     main_muted: Arc<AtomicBool>,
     mosaic_tracks: Arc<Mutex<Vec<crate::mosaic::MosaicTrack>>>,
     selected_mosaic_id: Arc<Mutex<Option<String>>>,
+    #[cfg(target_os = "macos")] mac_renderer: Arc<MacEmbeddedRenderer>,
 ) {
     std::thread::spawn(move || {
         let handle = handle_addr as MpvHandle;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
+        #[cfg(not(target_os = "macos"))]
         let mut last_osd_payload = String::new();
         let mut dirty = false;
 
@@ -1566,18 +1654,34 @@ fn spawn_event_loop(
                                     }
                                 }
 
-                                // Real-time dynamic mosaic OSD preview (~30Hz!)
-                                let m_tracks = mosaic_tracks.lock().clone();
-                                if !m_tracks.is_empty() || !last_osd_payload.is_empty() {
+                                // Real-time dynamic mosaic GPU post-process (macOS) / OSD preview (Windows) (~30Hz!)
+                                #[cfg(target_os = "macos")]
+                                {
+                                    let m_tracks = mosaic_tracks.lock().clone();
                                     let sel = selected_mosaic_id.lock().clone();
-                                    update_mosaic_osd_overlay(
+                                    let boxes = build_live_mosaic_boxes(
                                         &lib,
                                         handle,
                                         &m_tracks,
                                         sel.as_deref(),
                                         cur_t,
-                                        &mut last_osd_payload,
                                     );
+                                    mac_renderer.set_live_mosaics(boxes);
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    let m_tracks = mosaic_tracks.lock().clone();
+                                    if !m_tracks.is_empty() || !last_osd_payload.is_empty() {
+                                        let sel = selected_mosaic_id.lock().clone();
+                                        update_mosaic_osd_overlay(
+                                            &lib,
+                                            handle,
+                                            &m_tracks,
+                                            sel.as_deref(),
+                                            cur_t,
+                                            &mut last_osd_payload,
+                                        );
+                                    }
                                 }
                             }
 

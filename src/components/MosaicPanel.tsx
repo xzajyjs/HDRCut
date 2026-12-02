@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ChevronDown,
   Cpu,
@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Pencil,
   ScanSearch,
   Settings2,
   ShieldAlert,
@@ -84,6 +85,7 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
   onAdjustCurrentFrame,
 }) => {
   const { t } = useI18n();
+  const [editingCardId, setEditingCardId] = useState<string | null>(null);
 
   const installedModels = (modelStatus?.models ?? []).filter((m) => m.installed);
   const modelsReady = Boolean(modelStatus?.trackerReady && installedModels.length > 0);
@@ -212,22 +214,22 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
           )}
         </div>
 
-        {/* Primary Action Buttons: AI Detect & Manual Box */}
+        {/* Primary Action Buttons: AI Detect & Manual Box (identical non-scaling border-highlight hover) */}
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
             disabled={!hasMedia || isTracking || isDownloadingModels}
             onClick={onStartAiDetect}
-            className="h-9 px-2.5 rounded-xl bg-gradient-to-r from-cyan-500/20 to-sky-500/20 hover:from-cyan-500/30 hover:to-sky-500/30 border border-cyan-400/40 text-cyan-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            className="h-9 px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.1] hover:border-cyan-400/55 text-zinc-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <ScanSearch className="w-4 h-4 text-cyan-300 shrink-0" />
+            <ScanSearch className="w-4 h-4 text-cyan-400 shrink-0" />
             <span className="truncate">{t('mosaic.aiDetect')}</span>
           </button>
           <button
             type="button"
             disabled={!hasMedia || isTracking || isDownloadingModels}
             onClick={onStartManualDraw}
-            className="h-9 px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.1] hover:border-emerald-400/40 text-zinc-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            className="h-9 px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.1] hover:border-emerald-400/55 text-zinc-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <SquareDashedMousePointer className="w-4 h-4 text-emerald-400 shrink-0" />
             <span className="truncate">{t('mosaic.manualBox')}</span>
@@ -330,9 +332,51 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
                     } ${!tr.enabled ? 'opacity-55' : ''}`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
                         <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
-                        <span className="text-xs font-medium text-zinc-100 truncate">{tr.name}</span>
+                        {editingCardId === tr.id ? (
+                          <input
+                            type="text"
+                            autoFocus
+                            value={tr.name}
+                            placeholder={t('mosaic.renamePlaceholder')}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => onUpdateTrack(tr.id, { name: e.target.value })}
+                            onBlur={() => setEditingCardId(null)}
+                            onKeyDown={(e) => {
+                              e.stopPropagation();
+                              if (e.key === 'Enter' || e.key === 'Escape') {
+                                setEditingCardId(null);
+                              }
+                            }}
+                            className="flex-1 min-w-0 h-6 px-1.5 rounded bg-zinc-950/90 border border-cyan-400/60 text-xs text-zinc-100 outline-none"
+                          />
+                        ) : (
+                          <>
+                            <span
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                setEditingCardId(tr.id);
+                              }}
+                              title={t('mosaic.renameTitle')}
+                              className="text-xs font-medium text-zinc-100 truncate"
+                            >
+                              {tr.name}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectTrack(tr.id);
+                                setEditingCardId(tr.id);
+                              }}
+                              title={t('mosaic.renameTitle')}
+                              className="w-5 h-5 rounded flex items-center justify-center text-zinc-500 hover:text-cyan-300 hover:bg-white/[0.08] shrink-0 cursor-pointer transition-colors"
+                            >
+                              <Pencil className="w-2.5 h-2.5" />
+                            </button>
+                          </>
+                        )}
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
                         <button
@@ -388,12 +432,18 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
             {selectedTrack && (
               <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.07] space-y-3">
                 <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={selectedTrack.name}
-                    onChange={(e) => onUpdateTrack(selectedTrack.id, { name: e.target.value })}
-                    className="flex-1 h-7 px-2 rounded-lg bg-zinc-950/70 border border-white/[0.09] text-xs text-zinc-100 focus:outline-none focus:border-cyan-400/60"
-                  />
+                  <div className="flex-1 min-w-0 h-7 px-2 rounded-lg bg-zinc-950/80 border border-white/[0.12] hover:border-cyan-400/45 focus-within:border-cyan-400/75 flex items-center gap-1.5 transition-colors">
+                    <Pencil className="w-3 h-3 text-zinc-400 shrink-0 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={selectedTrack.name}
+                      placeholder={t('mosaic.renamePlaceholder')}
+                      title={t('mosaic.renameTitle')}
+                      onChange={(e) => onUpdateTrack(selectedTrack.id, { name: e.target.value })}
+                      onKeyDown={(e) => e.stopPropagation()}
+                      className="flex-1 min-w-0 bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+                    />
+                  </div>
                   <button
                     type="button"
                     disabled={isTracking}

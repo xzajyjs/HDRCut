@@ -29,6 +29,54 @@ const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 const GL_VIEWPORT: u32 = 0x0BA2;
 const GL_RGBA16F: c_int = 0x881A;
 const GL_RGBA8: c_int = 0x8058;
+const GL_RGBA: u32 = 0x1908;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_HALF_FLOAT: u32 = 0x140B;
+const GL_FRAMEBUFFER: u32 = 0x8D40;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_TEXTURE0: u32 = 0x84C0;
+const GL_TEXTURE1: u32 = 0x84C1;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+const GL_LINEAR: i32 = 0x2601;
+const GL_CLAMP_TO_EDGE: i32 = 0x812F;
+const GL_VERTEX_SHADER: u32 = 0x8B31;
+const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+const GL_COMPILE_STATUS: u32 = 0x8B81;
+const GL_LINK_STATUS: u32 = 0x8B82;
+const GL_TRIANGLES: u32 = 0x0004;
+const GL_BLEND: u32 = 0x0BE2;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
+const GL_DEPTH_TEST: u32 = 0x0B71;
+
+pub const MAX_LIVE_MOSAICS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveMosaicBox {
+    /// Top-down normalized FBO coords [0..1]
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    /// 0 = pixelate, 1 = blur, 2 = solid
+    pub style: i32,
+    /// 0 = rect, 1 = ellipse
+    pub shape: i32,
+    /// 0.0 .. 1.0
+    pub intensity: f32,
+    /// 0.0 .. 1.0
+    pub feather: f32,
+    /// Solid fill RGB [0..1]
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    /// 1 if selected in inspector
+    pub selected: i32,
+}
 
 #[link(name = "OpenGL", kind = "framework")]
 extern "C" {
@@ -51,6 +99,468 @@ extern "C" {
     fn CGLUnlockContext(ctx: *mut c_void) -> i32;
     fn glGetIntegerv(pname: u32, params: *mut i32);
     fn glFlush();
+    fn glViewport(x: i32, y: i32, width: i32, height: i32);
+    fn glDisable(cap: u32);
+    fn glGenFramebuffers(n: i32, ids: *mut u32);
+    fn glDeleteFramebuffers(n: i32, ids: *const u32);
+    fn glBindFramebuffer(target: u32, framebuffer: u32);
+    fn glFramebufferTexture2D(
+        target: u32,
+        attachment: u32,
+        textarget: u32,
+        texture: u32,
+        level: i32,
+    );
+    fn glCheckFramebufferStatus(target: u32) -> u32;
+    fn glGenTextures(n: i32, textures: *mut u32);
+    fn glDeleteTextures(n: i32, textures: *const u32);
+    fn glActiveTexture(texture: u32);
+    fn glBindTexture(target: u32, texture: u32);
+    fn glTexImage2D(
+        target: u32,
+        level: i32,
+        internalformat: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        ty: u32,
+        pixels: *const c_void,
+    );
+    fn glTexParameteri(target: u32, pname: u32, param: i32);
+    fn glGenVertexArrays(n: i32, arrays: *mut u32);
+    fn glDeleteVertexArrays(n: i32, arrays: *const u32);
+    fn glBindVertexArray(array: u32);
+    fn glCreateShader(shader_type: u32) -> u32;
+    fn glShaderSource(shader: u32, count: i32, string: *const *const c_char, length: *const i32);
+    fn glCompileShader(shader: u32);
+    fn glGetShaderiv(shader: u32, pname: u32, params: *mut i32);
+    fn glDeleteShader(shader: u32);
+    fn glCreateProgram() -> u32;
+    fn glAttachShader(program: u32, shader: u32);
+    fn glLinkProgram(program: u32);
+    fn glGetProgramiv(program: u32, pname: u32, params: *mut i32);
+    fn glDeleteProgram(program: u32);
+    fn glUseProgram(program: u32);
+    fn glGetUniformLocation(program: u32, name: *const c_char) -> i32;
+    fn glUniform1i(location: i32, v0: i32);
+    fn glUniform2f(location: i32, v0: f32, v1: f32);
+    fn glUniform4fv(location: i32, count: i32, value: *const f32);
+    fn glDrawArrays(mode: u32, first: i32, count: i32);
+}
+
+const VS_FULLSCREEN: &str = "#version 150 core\n\
+out vec2 vUv;\n\
+void main() {\n\
+    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n\
+    vUv = pos * 0.5 + 0.5;\n\
+    gl_Position = vec4(pos, 0.0, 1.0);\n\
+}\n\0";
+
+// Pass 1: Horizontal 25-tap Gaussian blur ONLY inside active blur boxes (+ vertical margin)
+const FS_HBLUR: &str = "#version 150 core\n\
+in vec2 vUv;\n\
+out vec4 fragColor;\n\
+uniform sampler2D uSrc;\n\
+uniform vec2 uRes;\n\
+uniform int uCount;\n\
+uniform vec4 uRects[16];\n\
+uniform vec4 uParams[16];\n\
+void main() {\n\
+    vec2 p = vec2(vUv.x, 1.0 - vUv.y);\n\
+    float minDim = min(uRes.x, uRes.y);\n\
+    float maxRadius = 0.0;\n\
+    for (int i = 0; i < uCount; i++) {\n\
+        if (int(uParams[i].x + 0.5) != 1) continue;\n\
+        vec4 r = uRects[i];\n\
+        float rad = clamp(minDim * (0.012 + uParams[i].z * 0.048), 6.0, 110.0);\n\
+        float padY = (rad + 4.0) / max(uRes.y, 1.0);\n\
+        float padX = 4.0 / max(uRes.x, 1.0);\n\
+        if (p.x >= r.x - padX && p.x <= r.z + padX && p.y >= r.y - padY && p.y <= r.w + padY) {\n\
+            maxRadius = max(maxRadius, rad);\n\
+        }\n\
+    }\n\
+    if (maxRadius <= 0.5) {\n\
+        fragColor = texture(uSrc, vUv);\n\
+        return;\n\
+    }\n\
+    float stepX = (maxRadius / 12.0) / max(uRes.x, 1.0);\n\
+    vec4 acc = vec4(0.0);\n\
+    float wsum = 0.0;\n\
+    for (int k = -12; k <= 12; k++) {\n\
+        float t = float(k) / 12.0;\n\
+        float w = exp(-2.4 * t * t);\n\
+        vec2 uv = vec2(clamp(vUv.x + float(k) * stepX, 0.0005, 0.9995), vUv.y);\n\
+        acc += texture(uSrc, uv) * w;\n\
+        wsum += w;\n\
+    }\n\
+    fragColor = acc / wsum;\n\
+}\n\0";
+
+// Pass 2: Composite real GPU Pixelation, Vertical Gaussian Blur (625-tap separable 2D!), Solid & Feather
+const FS_COMPOSITE: &str = "#version 150 core\n\
+in vec2 vUv;\n\
+out vec4 fragColor;\n\
+uniform sampler2D uSrc;\n\
+uniform sampler2D uTmp;\n\
+uniform vec2 uRes;\n\
+uniform int uCount;\n\
+uniform vec4 uRects[16];\n\
+uniform vec4 uParams[16];\n\
+uniform vec4 uColors[16];\n\
+float shapeAlpha(vec2 p, vec4 r, int isEllipse, float feather) {\n\
+    float rw = max(r.z - r.x, 0.0001);\n\
+    float rh = max(r.w - r.y, 0.0001);\n\
+    if (isEllipse == 1) {\n\
+        vec2 c = vec2(r.x + r.z, r.y + r.w) * 0.5;\n\
+        vec2 d = (p - c) / (vec2(rw, rh) * 0.5);\n\
+        float dist = length(d);\n\
+        if (dist >= 1.0) return 0.0;\n\
+        if (feather <= 0.005) return 1.0;\n\
+        float inner = clamp(1.0 - feather, 0.0, 0.99);\n\
+        return 1.0 - smoothstep(inner, 1.0, dist);\n\
+    } else {\n\
+        if (p.x < r.x || p.x > r.z || p.y < r.y || p.y > r.w) return 0.0;\n\
+        if (feather <= 0.005) return 1.0;\n\
+        float fNorm = min(rw, rh) * 0.35 * feather;\n\
+        float dEdge = min(min(p.x - r.x, r.z - p.x), min(p.y - r.y, r.w - p.y));\n\
+        return smoothstep(0.0, max(fNorm, 0.0001), dEdge);\n\
+    }\n\
+}\n\
+float borderMask(vec2 p, vec4 r, int isEllipse) {\n\
+    vec2 px = 2.0 / max(uRes, vec2(1.0));\n\
+    if (isEllipse == 1) {\n\
+        vec2 c = vec2(r.x + r.z, r.y + r.w) * 0.5;\n\
+        vec2 rad = max(vec2(r.z - r.x, r.w - r.y) * 0.5, vec2(0.0001));\n\
+        float dist = length((p - c) / rad);\n\
+        float bw = max(px.x / rad.x, px.y / rad.y);\n\
+        return (dist <= 1.0 + bw * 0.5 && dist >= 1.0 - bw) ? 1.0 : 0.0;\n\
+    } else {\n\
+        bool outer = p.x >= r.x - px.x * 0.5 && p.x <= r.z + px.x * 0.5 && p.y >= r.y - px.y * 0.5 && p.y <= r.w + px.y * 0.5;\n\
+        bool inner = p.x >= r.x + px.x && p.x <= r.z - px.x && p.y >= r.y + px.y && p.y <= r.w - px.y;\n\
+        return (outer && !inner) ? 1.0 : 0.0;\n\
+    }\n\
+}\n\
+void main() {\n\
+    vec4 col = texture(uSrc, vUv);\n\
+    vec2 p = vec2(vUv.x, 1.0 - vUv.y);\n\
+    float minDim = min(uRes.x, uRes.y);\n\
+    for (int i = 0; i < uCount; i++) {\n\
+        vec4 r = uRects[i];\n\
+        int style = int(uParams[i].x + 0.5);\n\
+        int isEllipse = int(uParams[i].y + 0.5);\n\
+        float intensity = clamp(uParams[i].z, 0.0, 1.0);\n\
+        float feather = clamp(uParams[i].w, 0.0, 1.0);\n\
+        float a = shapeAlpha(p, r, isEllipse, feather);\n\
+        if (a > 0.001) {\n\
+            if (style == 2) {\n\
+                col.rgb = mix(col.rgb, uColors[i].rgb, a);\n\
+            } else if (style == 1) {\n\
+                float rad = clamp(minDim * (0.012 + intensity * 0.048), 6.0, 110.0);\n\
+                float stepY = (rad / 12.0) / max(uRes.y, 1.0);\n\
+                vec4 acc = vec4(0.0);\n\
+                float wsum = 0.0;\n\
+                for (int k = -12; k <= 12; k++) {\n\
+                    float t = float(k) / 12.0;\n\
+                    float w = exp(-2.4 * t * t);\n\
+                    vec2 uv = vec2(vUv.x, clamp(vUv.y + float(k) * stepY, 0.0005, 0.9995));\n\
+                    acc += texture(uTmp, uv) * w;\n\
+                    wsum += w;\n\
+                }\n\
+                vec3 blurred = (acc / wsum).rgb;\n\
+                col.rgb = mix(col.rgb, blurred, a);\n\
+            } else {\n\
+                float blockPx = clamp(minDim * (0.008 + intensity * 0.044), 4.0, 140.0);\n\
+                vec2 cellUv = (floor(vUv * uRes / blockPx) + 0.5) * blockPx / uRes;\n\
+                vec3 pix = texture(uSrc, clamp(cellUv, vec2(0.0005), vec2(0.9995))).rgb;\n\
+                col.rgb = mix(col.rgb, pix, a);\n\
+            }\n\
+        }\n\
+        if (uColors[i].a > 0.5 && borderMask(p, r, isEllipse) > 0.5) {\n\
+            col.rgb = mix(col.rgb, vec3(0.13, 0.83, 0.93), 0.85);\n\
+        }\n\
+    }\n\
+    fragColor = col;\n\
+}\n\0";
+
+struct GlMosaicPost {
+    vao: u32,
+    prog_hblur: u32,
+    prog_comp: u32,
+    fbo_src: u32,
+    tex_src: u32,
+    fbo_tmp: u32,
+    tex_tmp: u32,
+    tex_w: i32,
+    tex_h: i32,
+    is_float: bool,
+    failed: bool,
+}
+
+impl GlMosaicPost {
+    unsafe fn compile_shader(ty: u32, src: &str) -> Option<u32> {
+        let s = glCreateShader(ty);
+        if s == 0 {
+            return None;
+        }
+        let ptr = src.as_ptr() as *const c_char;
+        glShaderSource(s, 1, &ptr, std::ptr::null());
+        glCompileShader(s);
+        let mut ok: i32 = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &mut ok);
+        if ok == 0 {
+            glDeleteShader(s);
+            return None;
+        }
+        Some(s)
+    }
+
+    unsafe fn link_program(vs_src: &str, fs_src: &str) -> Option<u32> {
+        let vs = Self::compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let fs = Self::compile_shader(GL_FRAGMENT_SHADER, fs_src)?;
+        let prog = glCreateProgram();
+        glAttachShader(prog, vs);
+        glAttachShader(prog, fs);
+        glLinkProgram(prog);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        let mut ok: i32 = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &mut ok);
+        if ok == 0 {
+            glDeleteProgram(prog);
+            return None;
+        }
+        Some(prog)
+    }
+
+    unsafe fn init(is_float: bool) -> Self {
+        let Some(prog_hblur) = Self::link_program(VS_FULLSCREEN, FS_HBLUR) else {
+            return Self::failed_stub();
+        };
+        let Some(prog_comp) = Self::link_program(VS_FULLSCREEN, FS_COMPOSITE) else {
+            glDeleteProgram(prog_hblur);
+            return Self::failed_stub();
+        };
+        let mut vao = 0u32;
+        glGenVertexArrays(1, &mut vao);
+        let mut fbo_src = 0u32;
+        let mut fbo_tmp = 0u32;
+        glGenFramebuffers(1, &mut fbo_src);
+        glGenFramebuffers(1, &mut fbo_tmp);
+        let mut tex_src = 0u32;
+        let mut tex_tmp = 0u32;
+        glGenTextures(1, &mut tex_src);
+        glGenTextures(1, &mut tex_tmp);
+        Self {
+            vao,
+            prog_hblur,
+            prog_comp,
+            fbo_src,
+            tex_src,
+            fbo_tmp,
+            tex_tmp,
+            tex_w: 0,
+            tex_h: 0,
+            is_float,
+            failed: false,
+        }
+    }
+
+    fn failed_stub() -> Self {
+        Self {
+            vao: 0,
+            prog_hblur: 0,
+            prog_comp: 0,
+            fbo_src: 0,
+            tex_src: 0,
+            fbo_tmp: 0,
+            tex_tmp: 0,
+            tex_w: 0,
+            tex_h: 0,
+            is_float: false,
+            failed: true,
+        }
+    }
+
+    unsafe fn ensure_size(&mut self, w: i32, h: i32, orig_fbo: u32) -> bool {
+        if self.failed {
+            return false;
+        }
+        if self.tex_w == w && self.tex_h == h {
+            return true;
+        }
+        let int_fmt = if self.is_float { GL_RGBA16F } else { GL_RGBA8 };
+        let px_ty = if self.is_float { GL_HALF_FLOAT } else { GL_UNSIGNED_BYTE };
+        for (fbo, tex) in [(self.fbo_src, self.tex_src), (self.fbo_tmp, self.tex_tmp)] {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                int_fmt,
+                w,
+                h,
+                0,
+                GL_RGBA,
+                px_ty,
+                std::ptr::null(),
+            );
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                glBindFramebuffer(GL_FRAMEBUFFER, orig_fbo);
+                self.failed = true;
+                return false;
+            }
+        }
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, orig_fbo);
+        self.tex_w = w;
+        self.tex_h = h;
+        true
+    }
+
+    unsafe fn render_post(&self, target_fbo: u32, w: i32, h: i32, boxes: &[LiveMosaicBox]) {
+        let count = boxes.len().min(MAX_LIVE_MOSAICS);
+        let mut rects = [0.0f32; MAX_LIVE_MOSAICS * 4];
+        let mut params = [0.0f32; MAX_LIVE_MOSAICS * 4];
+        let mut colors = [0.0f32; MAX_LIVE_MOSAICS * 4];
+        let mut has_blur = false;
+
+        for (i, b) in boxes.iter().take(count).enumerate() {
+            rects[i * 4] = b.x1;
+            rects[i * 4 + 1] = b.y1;
+            rects[i * 4 + 2] = b.x2;
+            rects[i * 4 + 3] = b.y2;
+            params[i * 4] = b.style as f32;
+            params[i * 4 + 1] = b.shape as f32;
+            params[i * 4 + 2] = b.intensity;
+            params[i * 4 + 3] = b.feather;
+            colors[i * 4] = b.r;
+            colors[i * 4 + 1] = b.g;
+            colors[i * 4 + 2] = b.b;
+            colors[i * 4 + 3] = b.selected as f32;
+            if b.style == 1 {
+                has_blur = true;
+            }
+        }
+
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glViewport(0, 0, w, h);
+        glBindVertexArray(self.vao);
+
+        // Pass 1: Horizontal Gaussian Blur into fbo_tmp (only when any box uses Gaussian Blur)
+        if has_blur {
+            glBindFramebuffer(GL_FRAMEBUFFER, self.fbo_tmp);
+            glUseProgram(self.prog_hblur);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, self.tex_src);
+            glUniform1i(glGetUniformLocation(self.prog_hblur, c"uSrc".as_ptr()), 0);
+            glUniform2f(
+                glGetUniformLocation(self.prog_hblur, c"uRes".as_ptr()),
+                w as f32,
+                h as f32,
+            );
+            glUniform1i(
+                glGetUniformLocation(self.prog_hblur, c"uCount".as_ptr()),
+                count as i32,
+            );
+            glUniform4fv(
+                glGetUniformLocation(self.prog_hblur, c"uRects".as_ptr()),
+                count as i32,
+                rects.as_ptr(),
+            );
+            glUniform4fv(
+                glGetUniformLocation(self.prog_hblur, c"uParams".as_ptr()),
+                count as i32,
+                params.as_ptr(),
+            );
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+
+        // Pass 2: Composite real pixelation + vertical Gaussian blur + solid + outline into CAOpenGLLayer FBO
+        glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
+        glUseProgram(self.prog_comp);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, self.tex_src);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(
+            GL_TEXTURE_2D,
+            if has_blur { self.tex_tmp } else { self.tex_src },
+        );
+        glUniform1i(glGetUniformLocation(self.prog_comp, c"uSrc".as_ptr()), 0);
+        glUniform1i(glGetUniformLocation(self.prog_comp, c"uTmp".as_ptr()), 1);
+        glUniform2f(
+            glGetUniformLocation(self.prog_comp, c"uRes".as_ptr()),
+            w as f32,
+            h as f32,
+        );
+        glUniform1i(
+            glGetUniformLocation(self.prog_comp, c"uCount".as_ptr()),
+            count as i32,
+        );
+        glUniform4fv(
+            glGetUniformLocation(self.prog_comp, c"uRects".as_ptr()),
+            count as i32,
+            rects.as_ptr(),
+        );
+        glUniform4fv(
+            glGetUniformLocation(self.prog_comp, c"uParams".as_ptr()),
+            count as i32,
+            params.as_ptr(),
+        );
+        glUniform4fv(
+            glGetUniformLocation(self.prog_comp, c"uColors".as_ptr()),
+            count as i32,
+            colors.as_ptr(),
+        );
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Restore clean GL state
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glUseProgram(0);
+        glBindVertexArray(0);
+        glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
+    }
+
+    unsafe fn destroy(&mut self) {
+        if self.prog_hblur != 0 {
+            glDeleteProgram(self.prog_hblur);
+        }
+        if self.prog_comp != 0 {
+            glDeleteProgram(self.prog_comp);
+        }
+        if self.fbo_src != 0 {
+            glDeleteFramebuffers(1, &self.fbo_src);
+        }
+        if self.fbo_tmp != 0 {
+            glDeleteFramebuffers(1, &self.fbo_tmp);
+        }
+        if self.tex_src != 0 {
+            glDeleteTextures(1, &self.tex_src);
+        }
+        if self.tex_tmp != 0 {
+            glDeleteTextures(1, &self.tex_tmp);
+        }
+        if self.vao != 0 {
+            glDeleteVertexArrays(1, &self.vao);
+        }
+        self.prog_hblur = 0;
+        self.prog_comp = 0;
+        self.fbo_src = 0;
+        self.fbo_tmp = 0;
+        self.tex_src = 0;
+        self.tex_tmp = 0;
+        self.vao = 0;
+    }
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -103,6 +613,8 @@ pub struct MacRenderState {
     shutting_down: AtomicBool,
     pending_redraw: AtomicBool,
     render_lock: Mutex<()>,
+    live_mosaics: Mutex<Vec<LiveMosaicBox>>,
+    gl_post: Mutex<Option<GlMosaicPost>>,
 }
 
 unsafe impl Send for MacRenderState {}
@@ -206,8 +718,29 @@ extern "C" fn layer_draw(
             (vp[2].max(1), vp[3].max(1))
         };
 
+        let boxes = st.live_mosaics.lock().clone();
+        let use_post = if !boxes.is_empty() && w > 4 && h > 4 {
+            let mut post_guard = st.gl_post.lock();
+            if post_guard.is_none() {
+                *post_guard = Some(GlMosaicPost::init(st.is_float_fbo));
+            }
+            if let Some(ref mut post) = *post_guard {
+                post.ensure_size(w, h, fbo as u32)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let render_fbo = if use_post {
+            st.gl_post.lock().as_ref().map(|p| p.fbo_src as i32).unwrap_or(fbo)
+        } else {
+            fbo
+        };
+
         let mut gl_fbo = MpvOpenGLFbo {
-            fbo,
+            fbo: render_fbo,
             w,
             h,
             internal_format: if st.is_float_fbo { GL_RGBA16F } else { GL_RGBA8 },
@@ -235,6 +768,13 @@ extern "C" fn layer_draw(
         ];
 
         (st.lib.render_context_render)(rctx, params.as_mut_ptr());
+
+        if use_post {
+            if let Some(ref post) = *st.gl_post.lock() {
+                post.render_post(fbo as u32, w, h, &boxes);
+            }
+        }
+
         glFlush();
         (st.lib.render_context_report_swap)(rctx);
 
@@ -481,6 +1021,8 @@ impl MacEmbeddedRenderer {
             shutting_down: AtomicBool::new(false),
             pending_redraw: AtomicBool::new(false),
             render_lock: Mutex::new(()),
+            live_mosaics: Mutex::new(Vec::new()),
+            gl_post: Mutex::new(None),
         });
 
         *ACTIVE_RENDERER.lock() = Some(state.clone());
@@ -619,6 +1161,36 @@ impl MacEmbeddedRenderer {
         });
     }
 
+    pub fn set_live_mosaics(&self, boxes: Vec<LiveMosaicBox>) {
+        let changed = {
+            let mut guard = self.state.live_mosaics.lock();
+            if *guard == boxes {
+                false
+            } else {
+                *guard = boxes;
+                true
+            }
+        };
+        if changed && !self.state.shutting_down.load(Ordering::Acquire) && self.state.gl_layer != 0
+        {
+            extern "C" fn redraw_layer_cb(ptr: *mut c_void) {
+                let layer = ptr as *mut AnyObject;
+                if !layer.is_null() {
+                    unsafe {
+                        let _: () = msg_send![layer, setNeedsDisplay];
+                    }
+                }
+            }
+            unsafe {
+                dispatch_async_f(
+                    &_dispatch_main_q as *const c_void,
+                    self.state.gl_layer as *mut c_void,
+                    redraw_layer_cb,
+                );
+            }
+        }
+    }
+
     pub fn shutdown(&self) {
         self.state.shutting_down.store(true, Ordering::SeqCst);
 
@@ -646,6 +1218,10 @@ impl MacEmbeddedRenderer {
                 if !cgl_ctx.is_null() {
                     CGLLockContext(cgl_ctx);
                     CGLSetCurrentContext(cgl_ctx);
+                    if let Some(ref mut post) = *self.state.gl_post.lock() {
+                        post.destroy();
+                    }
+                    *self.state.gl_post.lock() = None;
                     (self.state.lib.render_context_free)(rctx);
                     CGLSetCurrentContext(std::ptr::null_mut());
                     CGLUnlockContext(cgl_ctx);

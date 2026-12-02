@@ -322,7 +322,7 @@ pub fn apply_mosaics_yuv420p8(
             .clamp(4, 160)
             & !1;
         let block_c = (block_y / 2).max(2);
-        let blur_y = ((min_dim * (0.004 + intensity * 0.032)).round() as usize).clamp(2, 80);
+        let blur_y = ((min_dim * (0.012 + intensity * 0.048)).round() as usize).clamp(6, 110);
         let blur_c = (blur_y / 2).max(1);
         let (sr, sg, sb) = track.parse_solid_rgb();
         let (sy, su, sv) = rgb_to_limited_yuv(sr, sg, sb, is_bt2020, false);
@@ -411,7 +411,7 @@ pub fn apply_mosaics_yuv420p10le(
             .clamp(4, 160)
             & !1;
         let block_c = (block_y / 2).max(2);
-        let blur_y = ((min_dim * (0.004 + intensity * 0.032)).round() as usize).clamp(2, 80);
+        let blur_y = ((min_dim * (0.012 + intensity * 0.048)).round() as usize).clamp(6, 110);
         let blur_c = (blur_y / 2).max(1);
         let (sr, sg, sb) = track.parse_solid_rgb();
         let (sy, su, sv) = rgb_to_limited_yuv(sr, sg, sb, is_bt2020, true);
