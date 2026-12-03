@@ -21,6 +21,29 @@ pub struct ExportSegment {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ExportVideoClip {
+    pub file_path: String,
+    pub source_start: f64,
+    pub source_end: f64,
+    #[serde(default)]
+    pub codec_name: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub pix_fmt: Option<String>,
+    #[serde(default)]
+    pub color_transfer: Option<String>,
+    #[serde(default)]
+    pub keyframes: Vec<f64>,
+    #[serde(default)]
+    pub has_audio: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ExportAudioTrack {
     /// 0-based audio stream index in the source file (`0:a:{audio_index}`)
     pub audio_index: usize,
@@ -188,6 +211,9 @@ pub struct ExportRequest {
     /// Dynamic moving-object mosaic tracks (HDRCut 2.0)
     #[serde(default)]
     pub mosaic_tracks: Vec<crate::mosaic::MosaicTrack>,
+    /// Multi-clip video timeline sequence (HDRCut 2.5 — supports appended external video files + edge trims + razor splits)
+    #[serde(default)]
+    pub video_clips: Vec<ExportVideoClip>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -261,7 +287,19 @@ impl ExportManager {
             return Err(format!("源文件不存在: {}", req.input_path));
         }
 
-        if !req.is_full_file && req.kept_segments.is_empty() {
+        let is_multi_source = !req.video_clips.is_empty()
+            && req
+                .video_clips
+                .iter()
+                .any(|c| c.file_path != req.input_path);
+
+        if is_multi_source {
+            for clip in &req.video_clips {
+                if !Path::new(&clip.file_path).is_file() {
+                    return Err(format!("追加的视频文件不存在: {}", clip.file_path));
+                }
+            }
+        } else if !req.is_full_file && req.kept_segments.is_empty() {
             return Err("没有可保留的视频片段，请检查剪辑时间段设置".to_string());
         }
 
@@ -270,7 +308,13 @@ impl ExportManager {
                 .map_err(|e| format!("无法创建输出目录: {e}"))?;
         }
 
-        let expected_duration: f64 = if req.is_full_file {
+        let expected_duration: f64 = if is_multi_source {
+            req.video_clips
+                .iter()
+                .map(|c| (c.source_end - c.source_start).max(0.0))
+                .sum::<f64>()
+                .max(0.1)
+        } else if req.is_full_file {
             req.total_source_duration.max(0.1)
         } else {
             req.kept_segments
@@ -283,7 +327,10 @@ impl ExportManager {
         *self.cancelled.lock() = false;
 
         let mut temp_files: Vec<PathBuf> = Vec::new();
-        let result = if let Some(ref adv_cfg) = req.advanced {
+        let result = if is_multi_source {
+            self.run_multi_clip_export(&app, &ffmpeg, &req, expected_duration, &mut temp_files)
+                .await
+        } else if let Some(ref adv_cfg) = req.advanced {
             crate::advanced_export::run_advanced_export(
                 &app,
                 &ffmpeg,
@@ -1511,6 +1558,591 @@ impl ExportManager {
         );
 
         Ok(req.output_path.clone())
+    }
+
+    /// Multi-clip timeline export (HDRCut 2.5):
+    /// - Merges contiguous same-file splits so un-deleted razor cuts cause ZERO extra work or re-encoding.
+    /// - Stream-compatible clips use direct FFmpeg `concat` demuxer with `-c copy` (ZERO re-encoding, SSD-speed!).
+    /// - Only clips with incompatible codec / resolution / FPS / HDR transfer are hardware-normalized (VideoToolbox
+    ///   on macOS, software fallback elsewhere) to match the primary clip before lossless concat.
+    async fn run_multi_clip_export(
+        &self,
+        app: &AppHandle,
+        ffmpeg: &Path,
+        req: &ExportRequest,
+        expected_duration: f64,
+        temp_files: &mut Vec<PathBuf>,
+    ) -> Result<String, String> {
+        let total_started = std::time::Instant::now();
+        let merged = merge_contiguous_video_clips(&req.video_clips);
+        if merged.is_empty() {
+            return Err("没有可导出的视频片段".to_string());
+        }
+
+        let primary = &merged[0];
+        let any_has_audio = merged.iter().any(|c| c.has_audio);
+        let all_same_audio_presence = merged.iter().all(|c| c.has_audio == any_has_audio);
+        let all_compatible = all_same_audio_presence
+            && merged.iter().all(|c| clips_stream_compatible(primary, c));
+
+        let out_fmt = req.output_format.trim().to_ascii_lowercase();
+        let is_mp4 = out_fmt == "mp4"
+            || req
+                .output_path
+                .to_ascii_lowercase()
+                .ends_with(".mp4");
+        let has_mosaics = has_active_mosaics(req);
+        let needs_intermediate_target = req.advanced.is_some() || has_mosaics;
+
+        // Prepare ffconcat manifest: compatible clips reference source files directly (0 temp copy!),
+        // incompatible clips are hardware-normalized into temp MKVs matching primary spec.
+        let concat_path = std::env::temp_dir()
+            .join(format!("hdrcut_multiclip_{}.ffconcat", uuid::Uuid::new_v4()));
+        temp_files.push(concat_path.clone());
+
+        let mut manifest = String::from("ffconcat version 1.0\n");
+        let total_clips = merged.len();
+        let mut normalized_count = 0usize;
+
+        for (idx, clip) in merged.iter().enumerate() {
+            if *self.cancelled.lock() {
+                return self.emit_cancelled(app, req, expected_duration);
+            }
+
+            let clip_dur = (clip.source_end - clip.source_start).max(0.05);
+            let is_compat = clips_stream_compatible(primary, clip)
+                && (clip.has_audio == any_has_audio);
+
+            if is_compat && all_compatible {
+                let esc = escape_ffconcat_path(&clip.file_path);
+                manifest.push_str(&format!("file '{esc}'\n"));
+                if clip.source_start > 0.005 {
+                    manifest.push_str(&format!("inpoint {:.6}\n", clip.source_start));
+                }
+                manifest.push_str(&format!("outpoint {:.6}\n", clip.source_end));
+            } else if is_compat {
+                // Keep video 100% lossless (-c:v copy) while aligning container/audio framing with normalized siblings
+                let _ = app.emit(
+                    "export-progress",
+                    ExportProgressEvent {
+                        status: "running".into(),
+                        percent: (idx as f64 / total_clips.max(1) as f64) * 55.0,
+                        out_time_sec: 0.0,
+                        expected_duration_sec: expected_duration,
+                        speed: String::new(),
+                        written_bytes: 0,
+                        message: format!(
+                            "无损切分片段 [{}/{}]（视频零重编码）...",
+                            idx + 1,
+                            total_clips
+                        ),
+                        output_path: req.output_path.clone(),
+                        eta_sec: None,
+                        write_bytes_per_sec: None,
+                        elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
+                    },
+                );
+                let tmp_clip = std::env::temp_dir()
+                    .join(format!("hdrcut_mclip_{}_{}.mkv", idx, uuid::Uuid::new_v4()));
+                temp_files.push(tmp_clip.clone());
+                self.prepare_lossless_sibling_clip(
+                    ffmpeg,
+                    clip,
+                    clip_dur,
+                    any_has_audio,
+                    &tmp_clip,
+                )
+                .await?;
+                let esc = escape_ffconcat_path(&tmp_clip.to_string_lossy());
+                manifest.push_str(&format!("file '{esc}'\n"));
+            } else {
+                normalized_count += 1;
+                let _ = app.emit(
+                    "export-progress",
+                    ExportProgressEvent {
+                        status: "running".into(),
+                        percent: (idx as f64 / total_clips.max(1) as f64) * 55.0,
+                        out_time_sec: 0.0,
+                        expected_duration_sec: expected_duration,
+                        speed: String::new(),
+                        written_bytes: 0,
+                        message: format!(
+                            "硬件对齐异构视频片段 [{}/{}]...",
+                            idx + 1,
+                            total_clips
+                        ),
+                        output_path: req.output_path.clone(),
+                        eta_sec: None,
+                        write_bytes_per_sec: None,
+                        elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
+                    },
+                );
+                let tmp_clip = std::env::temp_dir()
+                    .join(format!("hdrcut_mnorm_{}_{}.mkv", idx, uuid::Uuid::new_v4()));
+                temp_files.push(tmp_clip.clone());
+                self.normalize_clip_to_primary(
+                    ffmpeg,
+                    primary,
+                    req.video_meta.as_ref(),
+                    clip,
+                    clip_dur,
+                    any_has_audio,
+                    &tmp_clip,
+                )
+                .await?;
+                let esc = escape_ffconcat_path(&tmp_clip.to_string_lossy());
+                manifest.push_str(&format!("file '{esc}'\n"));
+            }
+        }
+
+        std::fs::write(&concat_path, &manifest)
+            .map_err(|e| format!("写入多片段拼接清单失败: {e}"))?;
+
+        // Choose final destination (or intermediate stitched MKV if Advanced Export / Mosaics follow)
+        let stitch_out = if needs_intermediate_target {
+            let p = std::env::temp_dir()
+                .join(format!("hdrcut_mstitched_{}.mkv", uuid::Uuid::new_v4()));
+            temp_files.push(p.clone());
+            p
+        } else {
+            PathBuf::from(&req.output_path)
+        };
+
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "warning".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-nostats".into(),
+            "-f".into(),
+            "concat".into(),
+            "-safe".into(),
+            "0".into(),
+            "-i".into(),
+            concat_path.to_string_lossy().to_string(),
+            "-map".into(),
+            "0:v:0".into(),
+        ];
+        if any_has_audio {
+            args.extend(["-map".into(), "0:a:0?".into()]);
+        }
+        args.extend(["-c".into(), "copy".into()]);
+        if !needs_intermediate_target && is_mp4 {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+        args.push(stitch_out.to_string_lossy().to_string());
+
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动多片段拼接进程失败: {e}"))?;
+        *self.active_pid.lock() = child.id();
+
+        let stderr = child.stderr.take();
+        let stderr_handle = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            if let Some(err) = stderr {
+                let mut reader = BufReader::new(err).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    lines.push(line);
+                }
+            }
+            summarize_ffmpeg_stderr(lines, 100)
+        });
+
+        let pct_base = if all_compatible { 0.0 } else { 60.0 };
+        let pct_span = if needs_intermediate_target {
+            (40.0_f64).min(95.0 - pct_base)
+        } else {
+            99.0 - pct_base
+        };
+        let mut speed = String::new();
+        let mut out_time_sec = 0.0_f64;
+
+        if let Some(stdout) = child.stdout.take() {
+            let mut reader = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Some((k, v)) = line.split_once('=') {
+                    match k.trim() {
+                        "out_time_us" | "out_time_ms" => {
+                            if let Ok(us) = v.trim().parse::<i64>() {
+                                if us >= 0 {
+                                    out_time_sec = us as f64 / 1_000_000.0;
+                                }
+                            }
+                        }
+                        "speed" => speed = v.trim().to_string(),
+                        "progress" => {
+                            let frac = (out_time_sec / expected_duration.max(0.1)).clamp(0.0, 1.0);
+                            let written = std::fs::metadata(&stitch_out).map(|m| m.len()).unwrap_or(0);
+                            let _ = app.emit(
+                                "export-progress",
+                                ExportProgressEvent {
+                                    status: "running".into(),
+                                    percent: (pct_base + frac * pct_span).clamp(0.0, 99.0),
+                                    out_time_sec,
+                                    expected_duration_sec: expected_duration,
+                                    speed: speed.clone(),
+                                    written_bytes: written,
+                                    message: if normalized_count == 0 {
+                                        "多片段无损直拷拼接中".into()
+                                    } else {
+                                        "多片段高速封装拼接中".into()
+                                    },
+                                    output_path: req.output_path.clone(),
+                                    eta_sec: None,
+                                    write_bytes_per_sec: None,
+                                    elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("等待多片段拼接进程失败: {e}"))?;
+        *self.active_pid.lock() = None;
+
+        let stderr_text = stderr_handle.await.unwrap_or_default();
+        if *self.cancelled.lock() {
+            return self.emit_cancelled(app, req, expected_duration);
+        }
+        if !status.success() {
+            let msg = format!("多片段无损拼接失败:\n{stderr_text}");
+            let _ = app.emit(
+                "export-progress",
+                ExportProgressEvent {
+                    status: "error".into(),
+                    percent: 0.0,
+                    out_time_sec,
+                    expected_duration_sec: expected_duration,
+                    speed,
+                    written_bytes: 0,
+                    message: msg.clone(),
+                    output_path: req.output_path.clone(),
+                    eta_sec: None,
+                    write_bytes_per_sec: None,
+                    elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
+                },
+            );
+            return Err(msg);
+        }
+
+        // If Advanced Export or Mosaics are requested on top of multi-clip, delegate cleanly on stitched file
+        if needs_intermediate_target {
+            let mut sub_req = req.clone();
+            sub_req.input_path = stitch_out.to_string_lossy().to_string();
+            sub_req.video_clips.clear();
+            sub_req.is_full_file = true;
+            sub_req.total_source_duration = expected_duration;
+            sub_req.kept_segments = vec![ExportSegment {
+                start: 0.0,
+                end: expected_duration,
+            }];
+            sub_req.keyframes.clear();
+            if let Some(ref adv_cfg) = sub_req.advanced {
+                return crate::advanced_export::run_advanced_export(
+                    app,
+                    ffmpeg,
+                    &sub_req,
+                    adv_cfg,
+                    expected_duration,
+                    &self.active_pid,
+                    &self.cancelled,
+                    temp_files,
+                )
+                .await;
+            }
+            return self
+                .run_export_inner(app, ffmpeg, &sub_req, expected_duration, temp_files)
+                .await;
+        }
+
+        let final_size = std::fs::metadata(&req.output_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let total_elapsed = total_started.elapsed().as_secs_f64();
+        let avg_bps = if total_elapsed > 0.05 && final_size > 0 {
+            Some(final_size as f64 / total_elapsed)
+        } else {
+            None
+        };
+        let fmt_label = if is_mp4 { "MP4" } else { "MKV" };
+        let done_msg = if normalized_count == 0 {
+            format!("多片段无损 {fmt_label} 导出完成（零重编码）！")
+        } else {
+            format!("多片段 {fmt_label} 导出完成（已硬件对齐 {normalized_count} 个异构片段）！")
+        };
+        let _ = app.emit(
+            "export-progress",
+            ExportProgressEvent {
+                status: "done".into(),
+                percent: 100.0,
+                out_time_sec: expected_duration,
+                expected_duration_sec: expected_duration,
+                speed,
+                written_bytes: final_size,
+                message: done_msg,
+                output_path: req.output_path.clone(),
+                eta_sec: Some(0.0),
+                write_bytes_per_sec: avg_bps,
+                elapsed_sec: Some(total_elapsed),
+            },
+        );
+        Ok(req.output_path.clone())
+    }
+
+    async fn prepare_lossless_sibling_clip(
+        &self,
+        ffmpeg: &Path,
+        clip: &ExportVideoClip,
+        duration: f64,
+        want_audio: bool,
+        out_path: &Path,
+    ) -> Result<(), String> {
+        let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
+        if clip.source_start > 0.005 {
+            args.extend(["-ss".into(), format!("{:.6}", clip.source_start)]);
+        }
+        args.extend(["-t".into(), format!("{:.6}", duration), "-i".into(), clip.file_path.clone()]);
+        args.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
+        if want_audio {
+            if clip.has_audio {
+                args.extend([
+                    "-map".into(),
+                    "0:a:0".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                ]);
+            } else {
+                args.extend([
+                    "-f".into(),
+                    "lavfi".into(),
+                    "-t".into(),
+                    format!("{:.6}", duration),
+                    "-i".into(),
+                    "anullsrc=r=48000:cl=stereo".into(),
+                    "-map".into(),
+                    "1:a:0".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                    "-shortest".into(),
+                ]);
+            }
+        } else {
+            args.push("-an".into());
+        }
+        args.push(out_path.to_string_lossy().to_string());
+        self.run_temp_ffmpeg(ffmpeg, &args, "切分无损片段").await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn normalize_clip_to_primary(
+        &self,
+        ffmpeg: &Path,
+        primary: &ExportVideoClip,
+        primary_meta: Option<&SmartCutVideoMeta>,
+        clip: &ExportVideoClip,
+        duration: f64,
+        want_audio: bool,
+        out_path: &Path,
+    ) -> Result<(), String> {
+        let target_codec = primary
+            .codec_name
+            .as_deref()
+            .or_else(|| primary_meta.map(|m| m.codec_name.as_str()))
+            .unwrap_or("hevc");
+        let target_w = primary
+            .width
+            .or_else(|| primary_meta.map(|m| m.width))
+            .filter(|w| *w >= 64)
+            .unwrap_or(1920);
+        let target_h = primary
+            .height
+            .or_else(|| primary_meta.map(|m| m.height))
+            .filter(|h| *h >= 64)
+            .unwrap_or(1080);
+        let target_fps = primary
+            .fps
+            .or_else(|| primary_meta.map(|m| m.fps))
+            .filter(|f| *f >= 1.0 && *f <= 240.0)
+            .unwrap_or(30.0);
+        let target_pix = primary
+            .pix_fmt
+            .as_deref()
+            .or_else(|| primary_meta.and_then(|m| m.pix_fmt.as_deref()))
+            .unwrap_or("yuv420p");
+        let is_10bit = target_pix.contains("10") || target_pix.contains("p010");
+
+        let vf = format!(
+            "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,fps={target_fps:.3}"
+        );
+
+        let build_args = |use_hw: bool| -> Vec<String> {
+            let mut args: Vec<String> = vec![
+                "-y".into(),
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+            ];
+            if clip.source_start > 0.005 {
+                args.extend(["-ss".into(), format!("{:.6}", clip.source_start)]);
+            }
+            args.extend([
+                "-t".into(),
+                format!("{:.6}", duration),
+                "-i".into(),
+                clip.file_path.clone(),
+            ]);
+            if want_audio && !clip.has_audio {
+                args.extend([
+                    "-f".into(),
+                    "lavfi".into(),
+                    "-t".into(),
+                    format!("{:.6}", duration),
+                    "-i".into(),
+                    "anullsrc=r=48000:cl=stereo".into(),
+                ]);
+            }
+            args.extend(["-map".into(), "0:v:0".into(), "-vf".into(), vf.clone()]);
+
+            if use_hw {
+                if let Some(hw) = resolve_hw_smart_encoder(target_codec, is_10bit) {
+                    args.extend(["-c:v".into(), hw.into(), "-q:v".into(), "68".into()]);
+                    if hw == "hevc_videotoolbox" {
+                        args.extend([
+                            "-tag:v".into(),
+                            "hvc1".into(),
+                            "-pix_fmt".into(),
+                            if is_10bit { "p010le" } else { "nv12" }.into(),
+                        ]);
+                    } else {
+                        args.extend(["-pix_fmt".into(), "nv12".into()]);
+                    }
+                    if let Some(meta) = primary_meta {
+                        if let Some(bsf) = build_vt_vui_metadata_bsf(hw, meta) {
+                            args.extend(["-bsf:v".into(), bsf]);
+                        }
+                    }
+                }
+            } else {
+                let sw = resolve_smart_encoder(target_codec).unwrap_or("libx264");
+                args.extend(["-c:v".into(), sw.into()]);
+                if sw == "libx265" {
+                    args.extend(["-preset".into(), "fast".into(), "-crf".into(), "18".into()]);
+                } else {
+                    args.extend(["-preset".into(), "fast".into(), "-crf".into(), "18".into()]);
+                }
+                args.extend([
+                    "-pix_fmt".into(),
+                    if is_10bit { "yuv420p10le" } else { "yuv420p" }.into(),
+                ]);
+            }
+
+            if want_audio {
+                if clip.has_audio {
+                    args.extend([
+                        "-map".into(),
+                        "0:a:0".into(),
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "192k".into(),
+                        "-ar".into(),
+                        "48000".into(),
+                        "-ac".into(),
+                        "2".into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-map".into(),
+                        "1:a:0".into(),
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "192k".into(),
+                        "-shortest".into(),
+                    ]);
+                }
+            } else {
+                args.push("-an".into());
+            }
+            args.push(out_path.to_string_lossy().to_string());
+            args
+        };
+
+        if resolve_hw_smart_encoder(target_codec, is_10bit).is_some() {
+            let hw_args = build_args(true);
+            if self
+                .run_temp_ffmpeg(ffmpeg, &hw_args, "硬件对齐片段")
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        let sw_args = build_args(false);
+        self.run_temp_ffmpeg(ffmpeg, &sw_args, "对齐异构片段").await
+    }
+
+    async fn run_temp_ffmpeg(
+        &self,
+        ffmpeg: &Path,
+        args: &[String],
+        label: &str,
+    ) -> Result<(), String> {
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 {label} 失败: {e}"))?;
+        *self.active_pid.lock() = child.id();
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("等待 {label} 失败: {e}"))?;
+        *self.active_pid.lock() = None;
+        if *self.cancelled.lock() {
+            return Err("导出已取消".to_string());
+        }
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("{label} 失败: {}", err.trim()));
+        }
+        Ok(())
     }
 
     async fn encode_smart_boundary_clip(
@@ -2927,6 +3559,66 @@ pub(crate) fn push_audio_timeline_filter(
     out_label
 }
 
+/// Merge adjacent contiguous clips from the exact same source file so un-deleted razor splits
+/// collapse cleanly into a single zero-reencode stream-copy span.
+pub fn merge_contiguous_video_clips(clips: &[ExportVideoClip]) -> Vec<ExportVideoClip> {
+    let mut out: Vec<ExportVideoClip> = Vec::new();
+    for clip in clips {
+        if clip.source_end <= clip.source_start + 0.02 {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.file_path == clip.file_path
+                && (clip.source_start - last.source_end).abs() < 0.05
+            {
+                last.source_end = last.source_end.max(clip.source_end);
+                continue;
+            }
+        }
+        out.push(clip.clone());
+    }
+    out
+}
+
+fn norm_codec_name(c: Option<&str>) -> String {
+    match c.unwrap_or("").to_ascii_lowercase().as_str() {
+        "h265" | "hevc" | "hvc1" | "hev1" => "hevc".into(),
+        "avc" | "avc1" | "h264" => "h264".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Returns true if `clip` can be losslessly stream-copied alongside `primary` via FFmpeg concat demuxer.
+pub fn clips_stream_compatible(primary: &ExportVideoClip, clip: &ExportVideoClip) -> bool {
+    if primary.file_path == clip.file_path {
+        return true;
+    }
+    let c1 = norm_codec_name(primary.codec_name.as_deref());
+    let c2 = norm_codec_name(clip.codec_name.as_deref());
+    if c1.is_empty() || c1 != c2 {
+        return false;
+    }
+    if primary.width != clip.width || primary.height != clip.height {
+        return false;
+    }
+    let p1 = primary.pix_fmt.as_deref().unwrap_or("");
+    let p2 = clip.pix_fmt.as_deref().unwrap_or("");
+    if !p1.is_empty() && !p2.is_empty() && p1 != p2 {
+        return false;
+    }
+    let t1 = primary.color_transfer.as_deref().unwrap_or("");
+    let t2 = clip.color_transfer.as_deref().unwrap_or("");
+    if t1 != t2 {
+        return false;
+    }
+    if let (Some(f1), Some(f2)) = (primary.fps, clip.fps) {
+        if (f1 - f2).abs() > 0.5 {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3209,6 +3901,55 @@ mod tests {
             summary.contains("已折叠 78 条重复时间戳警告"),
             "expected collapsed warning count, got: {summary}"
         );
+    }
+
+    #[test]
+    fn test_merge_contiguous_video_clips_and_compatibility() {
+        let base = ExportVideoClip {
+            file_path: "/tmp/a.mp4".into(),
+            source_start: 0.0,
+            source_end: 10.0,
+            codec_name: Some("hevc".into()),
+            width: Some(3840),
+            height: Some(2160),
+            fps: Some(60.0),
+            pix_fmt: Some("yuv420p10le".into()),
+            color_transfer: Some("smpte2084".into()),
+            keyframes: vec![],
+            has_audio: true,
+        };
+        let split_right = ExportVideoClip {
+            source_start: 10.0,
+            source_end: 25.0,
+            ..base.clone()
+        };
+        let same_spec_b = ExportVideoClip {
+            file_path: "/tmp/b.mp4".into(),
+            source_start: 2.0,
+            source_end: 12.0,
+            codec_name: Some("h265".into()),
+            ..base.clone()
+        };
+        let diff_spec_c = ExportVideoClip {
+            file_path: "/tmp/c.mp4".into(),
+            source_start: 0.0,
+            source_end: 5.0,
+            codec_name: Some("h264".into()),
+            width: Some(1920),
+            height: Some(1080),
+            pix_fmt: Some("yuv420p".into()),
+            color_transfer: None,
+            ..base.clone()
+        };
+
+        let merged = merge_contiguous_video_clips(&[base.clone(), split_right, same_spec_b.clone()]);
+        assert_eq!(merged.len(), 2);
+        assert!((merged[0].source_start - 0.0).abs() < 1e-6);
+        assert!((merged[0].source_end - 25.0).abs() < 1e-6);
+        assert_eq!(merged[1].file_path, "/tmp/b.mp4");
+
+        assert!(clips_stream_compatible(&base, &same_spec_b));
+        assert!(!clips_stream_compatible(&base, &diff_spec_c));
     }
 }
 

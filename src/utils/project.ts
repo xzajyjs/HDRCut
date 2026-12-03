@@ -38,6 +38,7 @@ export function computeTabEditSignature(tab: TabSession): string {
       te: a.trim_end == null ? null : Math.round(a.trim_end * 1000),
       sv: a.sync_with_video !== false,
       cr: (a.cut_ranges || []).map((c) => [Math.round(c.start * 1000), Math.round(c.end * 1000)]),
+      sp: (a.split_points || []).map((p) => Math.round(p * 1000)),
     })),
     m: tab.mixedTracks.map((m) => ({
       id: m.id,
@@ -75,6 +76,11 @@ export function computeTabEditSignature(tab: TabSession): string {
       s: Math.round(mo.startTime * 1000),
       ed: Math.round(mo.endTime * 1000),
       kf: mo.keyframes.length,
+    })),
+    vc: (tab.videoClips || []).map((vc) => ({
+      fp: vc.file_path,
+      s: Math.round(vc.source_start * 1000),
+      e: Math.round(vc.source_end * 1000),
     })),
   });
 }
@@ -147,6 +153,7 @@ export function serializeProject(
       trim_end: a.trim_end ?? null,
       sync_with_video: a.sync_with_video !== false,
       cut_ranges: (a.cut_ranges || []).map((r) => ({ id: r.id, start: r.start, end: r.end })),
+      split_points: a.split_points ? [...a.split_points] : undefined,
     })),
     mixed_tracks: tab.mixedTracks.map((m) => ({
       ...m,
@@ -169,6 +176,10 @@ export function serializeProject(
     mosaic_tracks: (tab.mosaicTracks || []).map((mo) => ({
       ...mo,
       keyframes: mo.keyframes.map((k) => ({ ...k })),
+    })),
+    video_clips: (tab.videoClips || []).map((vc) => ({
+      ...vc,
+      keyframes: undefined,
     })),
     output_dir: tab.outputDir,
     export_format: tab.exportFormat,

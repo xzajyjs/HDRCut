@@ -7,6 +7,37 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.5.0] - 2026-12-03
+
+### English
+- **Multi-Clip Video Timeline (`V1`) with Appending & Direct Head/Tail Edge Trimming**:
+  - Added **Append Video (`+ Add`)** directly on `V1` to stitch multiple video files sequentially on a magnetic timeline, with unified I-frame keyframe ticks, instant multi-clip `libmpv` hardware preview, and `.hdrcut` project persistence.
+  - Added smooth **60 FPS left/right edge trim handles** on every video clip on `V1` (non-destructive head/tail trimming with live `libmpv` frame preview, floating `In / Out` timecode pill, optional keyframe snapping, and single-step Undo/Redo).
+- **Unified All-Track Razor Blade Tool (`C`) & Click-to-Select Segment Deletion (`V` + `Delete`/`Backspace`)**:
+  - Added a clean **Select (`V`) / Razor (`C`)** tool switcher in the timeline toolbar with a custom razor cursor and full-height glowing cut guide line spanning all tracks (`V1`, `A1..An`, `FX`).
+  - Clicking anywhere on the timeline with the **Razor Tool** uniformly slices **every track** (video clips, audio tracks, and mosaic tracks) into independent Left & Right segments.
+  - Switch back to **Select Tool (`V`)** to click any split segment on `V1`, `A1..An`, or `FX` and press `Delete` / `Backspace` (or click **Delete**) to remove just that piece: deleting a `V1` clip ripple-closes the timeline and auto-skips the removed span during live playback; deleting an audio or mosaic segment removes only that track segment without affecting `V1`.
+- **Zero-Reencode Lossless Multi-Clip Export & Zero Bloat**:
+  - Same-source splits/trims/deletes collapse contiguous pieces and stream through the existing 99%+ `-c:v copy` Smart Cut / lossless pipeline with zero temp copies.
+  - Appended video files with matching codec/resolution/FPS/HDR specs concatenate via FFmpeg `concat` demuxer with **`-c copy` (0% re-encoding)**; mismatched appended clips are automatically hardware-normalized (VideoToolbox on macOS) only on the mismatched clip(s).
+  - Zero new npm or Rust dependencies added — preserves instant startup and ultra-compact app bundle size.
+
+### 中文
+- **全新多段视频轨（`V1`）：支持追加视频与首尾边缘直接拖动裁剪**：
+  - 在 `V1` 视频轨标题栏新增 **「+ 添加」** 按钮，支持按顺序追加多个视频文件构成磁性时间轴，自动合并统一关键帧刻度、支持跨文件丝滑硬解实时预览与 `.hdrcut` 项目保存。
+  - 为 `V1` 上每一个视频片段新增 **60fps 丝滑左右边缘拖动裁剪手柄**（无损微调片头/片尾，拖拽时原生 `libmpv` 实时跟随预览并显示悬浮 `In / Out` 时间码，支持关键帧吸附与单步撤销/重做）。
+- **全轨统一裁切工具（剃刀 `C`）+ 鼠标选中片段删除（`V` + `Delete`/`Backspace`）**：
+  - 时间轴工具栏新增极简 **「选择 (V) / 裁切 (C)」** 工具切换；切至裁切工具后鼠标变为裁切刀，并贯穿所有轨道（`V1` 视频、`A1..An` 音轨、`FX` 打码轨）显示全高高亮切线与实时时间码。
+  - 在时间轴任意位置点击，**所有轨道统一从鼠标位置一刀切开分为左右两段**；切回 **选择工具 (`V`)** 后，可点击选中任意视频段、音轨段或打码段，按 `Delete` / `Backspace`（或工具栏删除按钮）精准删除：
+    - 删除 `V1` 视频段：磁性自动合拢并同步对齐关联轨道，实时预览瞬间跳过已删片段；
+    - 删除 `A1..An` 音轨段或 `FX` 打码段：仅删除该轨道被选中的那一段，不影响视频画面。
+- **极致性能、尽量零重编码与零体积膨胀**：
+  - 同源视频的切分、裁剪与删段在导出时自动合并相邻片段，直走 99%+ `-c:v copy` 无损 / 帧精确切点管道，无多余重编码与临时大文件。
+  - 追加的多个视频若编码/分辨率/帧率/HDR 规格一致，直接通过 FFmpeg `concat` 封装 **`-c copy` 零重编码极速拼接**；仅当存在异构视频时，自动通过 macOS VideoToolbox 硬件对齐该异构片段后再拼接。
+  - **零新增前端/Rust 第三方依赖**，保持秒开启动与超小打包体积。
+
+---
+
 ## [2.1.0] - 2026-12-03
 
 ### English

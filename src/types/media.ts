@@ -177,7 +177,40 @@ export interface EditableAudioTrack {
   sync_with_video?: boolean;
   /** Independent per-track cut-out ranges (in timeline seconds) */
   cut_ranges?: CutRange[];
+  /** Razor-tool split timestamps (in timeline seconds) separating independently selectable audio segments */
+  split_points?: number[];
 }
+
+export type TimelineTool = 'select' | 'razor';
+
+export interface TimelineVideoClip {
+  id: string;
+  file_path: string;
+  file_name: string;
+  /** Full original duration of the source video file (seconds) */
+  source_duration: number;
+  /** Non-destructive in-point in source file seconds (>= 0) */
+  source_start: number;
+  /** Non-destructive out-point in source file seconds (<= source_duration) */
+  source_end: number;
+  codec_name?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  pix_fmt?: string | null;
+  color_transfer?: string | null;
+  color_primaries?: string | null;
+  color_space?: string | null;
+  hdr_format?: string | null;
+  keyframes?: number[];
+  has_audio?: boolean;
+}
+
+export type TimelineSelection =
+  | { kind: 'video'; clipId: string }
+  | { kind: 'audio'; trackId: string; segStart: number; segEnd: number }
+  | { kind: 'mosaic'; trackId: string }
+  | null;
 
 export interface EditableSubtitleTrack {
   id: string;
@@ -344,6 +377,8 @@ export interface TabSession {
   mixedTracks: MixedAudioTrackConfig[];
   subtitleTracks: EditableSubtitleTrack[];
   mosaicTracks: MosaicTrack[];
+  /** Sequential magnetic video clips on V1 (supports appended videos, edge trims, razor splits & segment delete) */
+  videoClips: TimelineVideoClip[];
   activePreviewMixId?: string | null;
   /** Deterministic edit-state fingerprint captured on load/save to detect unsaved changes */
   savedSignature?: string;
@@ -401,6 +436,7 @@ export interface SavedProjectAudioTrack {
   trim_end?: number | null;
   sync_with_video?: boolean;
   cut_ranges?: CutRange[];
+  split_points?: number[];
 }
 
 export interface SavedProjectSubtitleTrack {
@@ -434,6 +470,7 @@ export interface SavedProjectTab {
   mixed_tracks: MixedAudioTrackConfig[];
   subtitle_tracks: SavedProjectSubtitleTrack[];
   mosaic_tracks?: MosaicTrack[];
+  video_clips?: TimelineVideoClip[];
   output_dir: string;
   export_format: 'mkv' | 'mp4';
 }

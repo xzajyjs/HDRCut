@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ZoomIn,
   ZoomOut,
@@ -15,6 +15,9 @@ import {
   RotateCcw,
   Layers,
   ScanSearch,
+  MousePointer2,
+  Plus,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -24,10 +27,18 @@ import type {
   ExportSegment,
   MixedAudioTrackConfig,
   MosaicTrack,
+  TimelineSelection,
+  TimelineTool,
+  TimelineVideoClip,
 } from '../types/media';
 import { formatTimecode } from '../utils/timecode';
 import { snapToNearestKeyframe } from '../utils/segments';
+import { computeAudioSegments, computeClipLayouts } from '../utils/timelineClips';
 import { useI18n } from '../i18n';
+
+const RAZOR_CURSOR_STYLE: React.CSSProperties = {
+  cursor: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%23fb7185' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='6' cy='6' r='3'/%3E%3Ccircle cx='6' cy='18' r='3'/%3E%3Cline x1='20' y1='4' x2='8.12' y2='15.88'/%3E%3Cline x1='14.47' y1='14.48' x2='20' y2='20'/%3E%3Cline x1='8.12' y1='8.12' x2='12' y2='12'/%3E%3C/svg%3E") 12 12, crosshair`,
+};
 
 interface TimelineProps {
   height: number;
@@ -41,6 +52,9 @@ interface TimelineProps {
   draftOut: number | null;
   smartCut: boolean;
   skimmingEnabled: boolean;
+  videoClips: TimelineVideoClip[];
+  activeTool: TimelineTool;
+  selectedItem: TimelineSelection;
   audioTracks: EditableAudioTrack[];
   mixedTracks: MixedAudioTrackConfig[];
   mosaicTracks?: MosaicTrack[];
@@ -50,6 +64,16 @@ interface TimelineProps {
   supportsAudioEdit: boolean;
   activePreviewAid: number;
   activePreviewMixId: string | null;
+  onChangeTool: (tool: TimelineTool) => void;
+  onSelectItem: (item: TimelineSelection) => void;
+  onAddVideoClip: () => void;
+  onTrimVideoClip: (
+    clipId: string,
+    patch: { source_start?: number; source_end?: number },
+    isLiveDrag?: boolean
+  ) => void;
+  onSplitAllTracksAt: (tlTime: number) => void;
+  onDeleteSelected: () => void;
   onToggleSmartCut: () => void;
   onToggleSkimming: () => void;
   onSkimMove: (seconds: number) => void;
@@ -80,6 +104,20 @@ type VideoDragMode =
   | { kind: 'range-start'; id: string }
   | { kind: 'range-end'; id: string };
 
+type VideoClipTrimState = {
+  clipId: string;
+  mode: 'trim-start' | 'trim-end';
+  startClientX: number;
+  origSourceStart: number;
+  origSourceEnd: number;
+  sourceDuration: number;
+  tlStart: number;
+  tlEnd: number;
+  clipKeyframes: number[];
+  hasRecordedHistory: boolean;
+  lastTlEdge: number;
+};
+
 type AudioDragState = {
   trackId: string;
   mode: 'move' | 'trim-start' | 'trim-end';
@@ -88,6 +126,7 @@ type AudioDragState = {
   origTrimStart: number;
   origTrimEnd: number;
   srcDur: number;
+  didMove: boolean;
 };
 
 type MosaicDragState = {
@@ -205,6 +244,9 @@ export const Timeline: React.FC<TimelineProps> = ({
   draftOut,
   smartCut,
   skimmingEnabled,
+  videoClips,
+  activeTool,
+  selectedItem,
   audioTracks,
   mixedTracks,
   mosaicTracks = [],
@@ -214,6 +256,12 @@ export const Timeline: React.FC<TimelineProps> = ({
   supportsAudioEdit,
   activePreviewAid,
   activePreviewMixId,
+  onChangeTool,
+  onSelectItem,
+  onAddVideoClip,
+  onTrimVideoClip,
+  onSplitAllTracksAt,
+  onDeleteSelected,
   onToggleSmartCut,
   onToggleSkimming,
   onSkimMove,
@@ -239,6 +287,12 @@ export const Timeline: React.FC<TimelineProps> = ({
   const [viewStart, setViewStart] = useState(0);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [trackWidth, setTrackWidth] = useState(800);
+  const [activeVideoClipDrag, setActiveVideoClipDrag] = useState<{
+    clipId: string;
+    mode: 'trim-start' | 'trim-end';
+    label: string;
+    edgeTime: number;
+  } | null>(null);
   const [activeAudioDrag, setActiveAudioDrag] = useState<{
     trackId: string;
     label: string;
@@ -251,20 +305,28 @@ export const Timeline: React.FC<TimelineProps> = ({
   } | null>(null);
 
   const videoDragRef = useRef<VideoDragMode | null>(null);
+  const videoClipTrimRef = useRef<VideoClipTrimState | null>(null);
+  const videoClipJustDraggedRef = useRef(false);
   const audioDragRef = useRef<AudioDragState | null>(null);
+  const audioJustDraggedRef = useRef(false);
   const mosaicDragRef = useRef<MosaicDragState | null>(null);
   const mosaicJustDraggedRef = useRef(false);
   const lastSeekRef = useRef(0);
+
+  const { layouts: videoClipLayouts } = useMemo(
+    () => computeClipLayouts(videoClips),
+    [videoClips]
+  );
 
   const viewDuration = duration > 0 ? duration / zoom : 1;
   const maxViewStart = Math.max(0, duration - viewDuration);
   const clampedViewStart = Math.min(Math.max(0, viewStart), maxViewStart);
 
-  // Reset zoom when a new video loads
+  // Reset zoom ONLY when a new primary video file loads (NOT during edge trims or clip deletes!)
   useEffect(() => {
     setZoom(1);
     setViewStart(0);
-  }, [duration]);
+  }, [mediaFilePath]);
 
   // Measure right track lane width via ResizeObserver
   useEffect(() => {
@@ -627,6 +689,13 @@ export const Timeline: React.FC<TimelineProps> = ({
       const st = audioDragRef.current;
       if (!st || duration <= 0 || usableWidth <= 0) return;
       const dx = e.clientX - st.startClientX;
+      if (!st.didMove && Math.abs(dx) < 4 && st.mode === 'move') return;
+      if (!st.didMove) {
+        st.didMove = true;
+        audioJustDraggedRef.current = true;
+        // Push 1 undo snapshot when real dragging actually begins
+        onUpdateAudioTrackTimeline(st.trackId, {}, false);
+      }
       const deltaSec = (dx / usableWidth) * viewDuration;
 
       // Snap threshold in seconds (~6px)
@@ -700,8 +769,13 @@ export const Timeline: React.FC<TimelineProps> = ({
       if (!st) return;
       audioDragRef.current = null;
       setActiveAudioDrag(null);
-      // Commit final state cleanly
-      onUpdateAudioTrackTimeline(st.trackId, {}, false);
+      if (st.didMove) {
+        // Commit final state cleanly
+        onUpdateAudioTrackTimeline(st.trackId, {}, false);
+        window.setTimeout(() => {
+          audioJustDraggedRef.current = false;
+        }, 0);
+      }
     };
 
     window.addEventListener('pointermove', onWinMove);
@@ -717,7 +791,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     track: EditableAudioTrack,
     mode: 'move' | 'trim-start' | 'trim-end'
   ) => {
-    if (!supportsAudioEdit || duration <= 0) return;
+    if (!supportsAudioEdit || duration <= 0 || activeTool === 'razor') return;
     e.stopPropagation();
     onSkimEnd(false);
     const srcDur =
@@ -729,9 +803,6 @@ export const Timeline: React.FC<TimelineProps> = ({
         ? Math.min(srcDur, Math.max(origTrimStart + 0.1, track.trim_end))
         : srcDur;
 
-    // Push 1 undo snapshot before live dragging starts
-    onUpdateAudioTrackTimeline(track.id, {}, false);
-
     audioDragRef.current = {
       trackId: track.id,
       mode,
@@ -740,7 +811,126 @@ export const Timeline: React.FC<TimelineProps> = ({
       origTrimStart,
       origTrimEnd,
       srcDur,
+      didMove: false,
     };
+  };
+
+  // Global window pointer listeners for 60fps Video Clip Head/Tail Edge Trimming on V1
+  useEffect(() => {
+    const MIN_CLIP_DUR = 0.1;
+
+    const onWinMove = (e: PointerEvent) => {
+      const st = videoClipTrimRef.current;
+      if (!st || duration <= 0 || usableWidth <= 0) return;
+      const dx = e.clientX - st.startClientX;
+      if (!st.hasRecordedHistory && Math.abs(dx) >= 2) {
+        onTrimVideoClip(st.clipId, {}, false);
+        st.hasRecordedHistory = true;
+      }
+      const deltaSec = (dx / usableWidth) * viewDuration;
+
+      if (st.mode === 'trim-start') {
+        const maxStart = Math.max(0, st.origSourceEnd - MIN_CLIP_DUR);
+        let nextSrcStart = Math.min(maxStart, Math.max(0, st.origSourceStart + deltaSec));
+        if (!smartCut && st.clipKeyframes.length > 0) {
+          nextSrcStart = Math.min(
+            maxStart,
+            Math.max(0, snapToNearestKeyframe(nextSrcStart, st.clipKeyframes, st.sourceDuration, 'nearest'))
+          );
+        }
+        const rounded = Math.round(nextSrcStart * 100) / 100;
+        const tlEdge = st.tlStart;
+        st.lastTlEdge = tlEdge;
+        setActiveVideoClipDrag({
+          clipId: st.clipId,
+          mode: 'trim-start',
+          label: `In ${formatTimecode(rounded, true)}`,
+          edgeTime: tlEdge,
+        });
+        onTrimVideoClip(st.clipId, { source_start: rounded }, true);
+        throttledSeek(tlEdge, false);
+      } else {
+        const minEnd = Math.min(st.sourceDuration, st.origSourceStart + MIN_CLIP_DUR);
+        let nextSrcEnd = Math.min(st.sourceDuration, Math.max(minEnd, st.origSourceEnd + deltaSec));
+        if (!smartCut && st.clipKeyframes.length > 0) {
+          nextSrcEnd = Math.min(
+            st.sourceDuration,
+            Math.max(minEnd, snapToNearestKeyframe(nextSrcEnd, st.clipKeyframes, st.sourceDuration, 'nearest'))
+          );
+        }
+        const rounded = Math.round(nextSrcEnd * 100) / 100;
+        const tlEdge = st.tlStart + Math.max(MIN_CLIP_DUR, rounded - st.origSourceStart);
+        st.lastTlEdge = tlEdge;
+        setActiveVideoClipDrag({
+          clipId: st.clipId,
+          mode: 'trim-end',
+          label: `Out ${formatTimecode(rounded, true)}`,
+          edgeTime: tlEdge,
+        });
+        onTrimVideoClip(st.clipId, { source_end: rounded }, true);
+        throttledSeek(Math.max(0, tlEdge - 0.02), false);
+      }
+    };
+
+    const onWinUp = () => {
+      const st = videoClipTrimRef.current;
+      if (!st) return;
+      videoClipTrimRef.current = null;
+      setActiveVideoClipDrag(null);
+      if (st.hasRecordedHistory) {
+        onSeek(Math.max(0, st.lastTlEdge - (st.mode === 'trim-end' ? 0.02 : 0)), true);
+      }
+      window.setTimeout(() => {
+        videoClipJustDraggedRef.current = false;
+      }, 0);
+    };
+
+    window.addEventListener('pointermove', onWinMove);
+    window.addEventListener('pointerup', onWinUp);
+    window.addEventListener('pointercancel', onWinUp);
+    return () => {
+      window.removeEventListener('pointermove', onWinMove);
+      window.removeEventListener('pointerup', onWinUp);
+      window.removeEventListener('pointercancel', onWinUp);
+    };
+  }, [duration, usableWidth, viewDuration, smartCut, onTrimVideoClip, throttledSeek, onSeek]);
+
+  const startVideoClipTrimDrag = (
+    e: React.PointerEvent,
+    clip: TimelineVideoClip,
+    tlStart: number,
+    tlEnd: number,
+    mode: 'trim-start' | 'trim-end'
+  ) => {
+    if (duration <= 0 || activeTool === 'razor') return;
+    e.stopPropagation();
+    e.preventDefault();
+    onSkimEnd(false);
+    onSelectItem({ kind: 'video', clipId: clip.id });
+    videoClipJustDraggedRef.current = true;
+    const edgeTime = mode === 'trim-start' ? tlStart : tlEnd;
+    videoClipTrimRef.current = {
+      clipId: clip.id,
+      mode,
+      startClientX: e.clientX,
+      origSourceStart: clip.source_start,
+      origSourceEnd: clip.source_end,
+      sourceDuration: clip.source_duration,
+      tlStart,
+      tlEnd,
+      clipKeyframes: clip.keyframes || [],
+      hasRecordedHistory: false,
+      lastTlEdge: edgeTime,
+    };
+    setActiveVideoClipDrag({
+      clipId: clip.id,
+      mode,
+      label: `${mode === 'trim-start' ? 'In' : 'Out'} ${formatTimecode(
+        mode === 'trim-start' ? clip.source_start : clip.source_end,
+        true
+      )}`,
+      edgeTime,
+    });
   };
 
   // Global window pointer listeners for smooth Mosaic Track left/right edge-trimming (no whole-clip move)
@@ -883,8 +1073,22 @@ export const Timeline: React.FC<TimelineProps> = ({
     }
   };
 
+  const triggerRazorAtClientX = useCallback(
+    (clientX: number, container: HTMLElement) => {
+      if (duration <= 0) return;
+      const rect = container.getBoundingClientRect();
+      const rawSec = xToTime(clientX - rect.left);
+      const cutSec = !smartCut
+        ? snapToNearestKeyframe(rawSec, keyframes, duration, 'nearest')
+        : rawSec;
+      onSplitAllTracksAt(cutSec);
+    },
+    [duration, xToTime, smartCut, keyframes, onSplitAllTracksAt]
+  );
+
   const handleTrackSurfaceHover = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (duration <= 0 || audioDragRef.current || mosaicDragRef.current) return;
+    if (duration <= 0 || audioDragRef.current || mosaicDragRef.current || videoClipTrimRef.current)
+      return;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const sec = xToTime(x);
@@ -895,10 +1099,23 @@ export const Timeline: React.FC<TimelineProps> = ({
   };
 
   const handleTrackSurfaceBackgroundClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (duration <= 0 || audioDragRef.current || mosaicDragRef.current || mosaicJustDraggedRef.current)
+    if (
+      duration <= 0 ||
+      audioDragRef.current ||
+      audioJustDraggedRef.current ||
+      mosaicDragRef.current ||
+      mosaicJustDraggedRef.current ||
+      videoClipTrimRef.current ||
+      videoClipJustDraggedRef.current
+    )
       return;
+    if (activeTool === 'razor') {
+      triggerRazorAtClientX(e.clientX, e.currentTarget);
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const sec = xToTime(e.clientX - rect.left);
+    onSelectItem(null);
     if (skimmingEnabled) {
       onSkimCommit(sec);
     } else {
@@ -917,33 +1134,74 @@ export const Timeline: React.FC<TimelineProps> = ({
     >
       {/* Timeline Top Toolbar */}
       <div className="h-[34px] px-3.5 border-b border-white/[0.06] flex items-center justify-between text-[11px] shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {/* NLE Tool Switcher: Select (V) / Razor Blade Split (C) */}
+          <div className="flex items-center rounded-md bg-white/[0.04] p-0.5 border border-white/[0.08] shrink-0">
+            <button
+              type="button"
+              onClick={() => onChangeTool('select')}
+              title={t('tl.toolSelectTitle')}
+              className={`h-5 px-2 rounded flex items-center gap-1 text-[10px] font-medium transition-colors cursor-pointer ${
+                activeTool === 'select'
+                  ? 'bg-cyan-500/25 text-cyan-100 border border-cyan-400/45'
+                  : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+              }`}
+            >
+              <MousePointer2 className="w-3 h-3" />
+              <span>{t('tl.toolSelect')}</span>
+              <span className="text-[9px] opacity-60 font-mono">V</span>
+            </button>
+            <button
+              type="button"
+              disabled={duration <= 0}
+              onClick={() => onChangeTool(activeTool === 'razor' ? 'select' : 'razor')}
+              title={t('tl.toolRazorTitle')}
+              className={`h-5 px-2 rounded flex items-center gap-1 text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-35 ${
+                activeTool === 'razor'
+                  ? 'bg-rose-500/30 text-rose-100 border border-rose-400/60 shadow-[0_0_8px_rgba(244,63,94,0.35)]'
+                  : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+              }`}
+            >
+              <Scissors className="w-3 h-3" />
+              <span>{t('tl.toolRazor')}</span>
+              <span className="text-[9px] opacity-60 font-mono">C</span>
+            </button>
+          </div>
+
+          {/* Delete Selected Segment Action (visible whenever any V/A/FX segment is selected) */}
+          {selectedItem && (
+            <button
+              type="button"
+              onClick={onDeleteSelected}
+              title={t('tl.deleteSelectedTitle')}
+              className="h-6 px-2 rounded-md bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/45 text-rose-200 text-[10px] font-medium flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>{t('tl.deleteSelected')}</span>
+            </button>
+          )}
+
+          <div className="hidden lg:flex items-center gap-1.5 shrink-0">
             <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400/70 inline-block" />
             <span className="text-zinc-400">{t('tl.keptSegments', { n: keptSegments.length })}</span>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <span className="w-2.5 h-2.5 rounded-sm bg-rose-500/70 inline-block" />
-            <span className="text-zinc-400">{t('tl.removedRanges')}</span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="hidden xl:flex items-center gap-1.5 shrink-0">
             <span className="w-1.5 h-2.5 bg-amber-400 inline-block" />
             <span className="text-zinc-400">{t('tl.keyframes')}</span>
           </div>
-          {duration > 0 && audioTracks.length > 0 && (
-            <span className="hidden xl:inline-flex items-center gap-1 text-[10px] text-zinc-500 truncate">
-              · {t('tl.audioTrackHint')}
-            </span>
-          )}
           {hoverTime !== null && duration > 0 && (
             <span
               className={`font-mono-num px-1.5 py-0.5 rounded shrink-0 ${
-                skimmingEnabled
+                activeTool === 'razor'
+                  ? 'text-rose-200 bg-rose-500/20 border border-rose-400/35'
+                  : skimmingEnabled
                   ? 'text-orange-300 bg-orange-500/15'
                   : 'text-cyan-300 bg-cyan-500/10'
               }`}
             >
-              {skimmingEnabled ? t('tl.skim') : t('tl.cursor')} {formatTimecode(hoverTime, true)}
+              {activeTool === 'razor'
+                ? t('tl.razorCutAt', { t: formatTimecode(hoverTime, true) })
+                : `${skimmingEnabled ? t('tl.skim') : t('tl.cursor')} ${formatTimecode(hoverTime, true)}`}
             </span>
           )}
         </div>
@@ -1061,34 +1319,195 @@ export const Timeline: React.FC<TimelineProps> = ({
 
         {/* Scrollable Tracks Area */}
         <div className="flex-1 min-h-0 overflow-y-auto relative">
-          {/* V1 — Video Track */}
+          {/* V1 — Video Track (Interactive Multi-Clip Blocks + Edge Trim + 60fps I-frame Keyframe Strip) */}
           <div className="flex h-[56px] border-b border-white/[0.06]">
             <div
               style={{ width: `${TRACK_HEADER_W}px` }}
               className="shrink-0 px-2.5 py-1.5 border-r border-white/[0.07] bg-[#0e121a] flex flex-col justify-between"
             >
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="px-1 py-0.5 rounded bg-emerald-500/20 text-[9px] font-mono-num font-bold text-emerald-300 shrink-0">
-                  V1
-                </span>
-                <Film className="w-3 h-3 text-emerald-400 shrink-0" />
-                <span className="text-[11px] font-medium text-zinc-200 truncate">
-                  {t('tl.videoTrackLabel')}
-                </span>
+              <div className="flex items-center justify-between gap-1 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="px-1 py-0.5 rounded bg-emerald-500/20 text-[9px] font-mono-num font-bold text-emerald-300 shrink-0">
+                    V1
+                  </span>
+                  <Film className="w-3 h-3 text-emerald-400 shrink-0" />
+                  <span className="text-[11px] font-medium text-zinc-200 truncate">
+                    {t('tl.videoTrackLabel')}
+                  </span>
+                </div>
+                {duration > 0 && (
+                  <button
+                    type="button"
+                    onClick={onAddVideoClip}
+                    title={t('tl.addVideoClipTitle')}
+                    className="h-5 px-1.5 rounded bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-400/35 text-[9px] font-medium text-emerald-200 flex items-center gap-0.5 cursor-pointer transition-colors shrink-0"
+                  >
+                    <Plus className="w-2.5 h-2.5" />
+                    <span>{t('tl.addVideoClip')}</span>
+                  </button>
+                )}
               </div>
-              <div className="text-[9px] text-zinc-500 truncate">
-                {t('tl.videoTrackSub')}
+              <div className="flex items-center justify-between gap-1 text-[9px] text-zinc-500">
+                <span className="truncate">{t('tl.videoTrackSub')}</span>
+                {videoClips.length > 1 && (
+                  <span className="px-1 rounded bg-white/[0.06] text-emerald-300/90 font-mono-num shrink-0">
+                    {t('tl.videoClipCount', { n: videoClips.length })}
+                  </span>
+                )}
               </div>
             </div>
 
-            <div className="flex-1 min-w-0 relative overflow-hidden">
+            <div
+              style={activeTool === 'razor' ? RAZOR_CURSOR_STYLE : undefined}
+              className="flex-1 min-w-0 relative overflow-hidden"
+              onMouseMove={handleTrackSurfaceHover}
+              onClick={handleTrackSurfaceBackgroundClick}
+            >
+              {/* Background 60fps Canvas 2D: Keyframe I-frame ticks + legacy CutRanges */}
               <canvas
                 ref={videoCanvasRef}
-                onPointerDown={(e) => handleRulerOrVideoDown(e, true)}
+                onPointerDown={(e) => {
+                  if (activeTool === 'razor') return;
+                  handleRulerOrVideoDown(e, true);
+                }}
                 onPointerMove={handleRulerOrVideoMove}
                 onPointerUp={handleRulerOrVideoUp}
+                style={activeTool === 'razor' ? RAZOR_CURSOR_STYLE : undefined}
                 className="block w-full h-full cursor-pointer"
               />
+
+              {/* Foreground Interactive Video Clip Blocks (Edge-Trimmable, Razor-Splittable & Selectable) */}
+              {duration > 0 &&
+                videoClipLayouts.map((lay) => {
+                  const rawX1 = timeToX(lay.tlStart);
+                  const rawX2 = timeToX(lay.tlEnd);
+                  if (rawX2 < -6 || rawX1 > trackWidth + 6) return null;
+                  const vx1 = Math.max(0, rawX1);
+                  const vx2 = Math.min(trackWidth, rawX2);
+                  const vw = Math.max(4, vx2 - vx1);
+                  const isSel =
+                    selectedItem?.kind === 'video' && selectedItem.clipId === lay.clip.id;
+                  const isDraggingThis = activeVideoClipDrag?.clipId === lay.clip.id;
+                  const isDraggingStart =
+                    isDraggingThis && activeVideoClipDrag?.mode === 'trim-start';
+                  const isDraggingEnd = isDraggingThis && activeVideoClipDrag?.mode === 'trim-end';
+                  const isTrimmedHead = lay.clip.source_start > 0.05;
+                  const isTrimmedTail = lay.clip.source_end < lay.clip.source_duration - 0.05;
+                  const isSecondaryFile =
+                    videoClips.length > 0 && lay.clip.file_path !== videoClips[0].file_path;
+
+                  return (
+                    <div
+                      key={lay.clip.id}
+                      style={{
+                        left: `${vx1}px`,
+                        width: `${vw}px`,
+                        ...(activeTool === 'razor' ? RAZOR_CURSOR_STYLE : {}),
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (videoClipJustDraggedRef.current) return;
+                        if (activeTool === 'razor') {
+                          const parent = e.currentTarget.parentElement;
+                          if (parent) triggerRazorAtClientX(e.clientX, parent);
+                          return;
+                        }
+                        onSelectItem({ kind: 'video', clipId: lay.clip.id });
+                        const parent = e.currentTarget.parentElement;
+                        if (parent) {
+                          const rect = parent.getBoundingClientRect();
+                          const sec = xToTime(e.clientX - rect.left);
+                          if (skimmingEnabled) onSkimCommit(sec);
+                          else onSeek(sec, true);
+                        }
+                      }}
+                      className={`group/vclip absolute top-[4px] h-[38px] rounded-[5px] border select-none transition-colors ${
+                        activeTool === 'razor' ? '' : 'cursor-pointer'
+                      } ${
+                        isSel || isDraggingThis
+                          ? 'z-20 border-cyan-300 ring-1 ring-cyan-300/70 bg-emerald-400/20 shadow-[0_0_12px_rgba(34,211,238,0.28)]'
+                          : isSecondaryFile
+                          ? 'z-10 border-teal-300/60 hover:border-teal-200/90 bg-teal-500/18'
+                          : 'z-10 border-emerald-400/55 hover:border-emerald-300/90 bg-emerald-500/10'
+                      }`}
+                    >
+                      {/* Clip Metadata Header (Filename + HDR + Trimmed Duration) */}
+                      {vw >= 44 && (
+                        <div className="pointer-events-none h-full px-2.5 flex items-center justify-between gap-1.5 text-[10px] overflow-hidden">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className="font-medium text-emerald-50/95 truncate drop-shadow">
+                              {lay.clip.file_name}
+                            </span>
+                            {lay.clip.hdr_format && lay.clip.hdr_format !== 'SDR' && vw >= 110 && (
+                              <span className="px-1 rounded bg-amber-400/25 border border-amber-300/45 text-[8px] font-bold text-amber-200 shrink-0">
+                                HDR
+                              </span>
+                            )}
+                          </div>
+                          {vw >= 96 && (
+                            <span className="text-[9px] font-mono-num text-emerald-100/80 shrink-0">
+                              {formatTimecode(lay.duration, false)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Left Edge Head-Trim Handle */}
+                      {activeTool === 'select' && rawX1 >= -2 && (
+                        <div
+                          onPointerDown={(e) =>
+                            startVideoClipTrimDrag(e, lay.clip, lay.tlStart, lay.tlEnd, 'trim-start')
+                          }
+                          onClick={(e) => e.stopPropagation()}
+                          title={t('tl.videoTrimStartTitle')}
+                          className={`absolute left-0 top-0 bottom-0 w-2.5 rounded-l-[4px] cursor-ew-resize z-20 transition-colors ${
+                            isDraggingStart
+                              ? 'bg-cyan-300'
+                              : isTrimmedHead
+                              ? 'bg-cyan-400/65 hover:bg-cyan-300'
+                              : 'bg-emerald-300/25 group-hover/vclip:bg-emerald-300/55 hover:!bg-cyan-300'
+                          }`}
+                        />
+                      )}
+
+                      {/* Right Edge Tail-Trim Handle */}
+                      {activeTool === 'select' && rawX2 <= trackWidth + 2 && (
+                        <div
+                          onPointerDown={(e) =>
+                            startVideoClipTrimDrag(e, lay.clip, lay.tlStart, lay.tlEnd, 'trim-end')
+                          }
+                          onClick={(e) => e.stopPropagation()}
+                          title={t('tl.videoTrimEndTitle')}
+                          className={`absolute right-0 top-0 bottom-0 w-2.5 rounded-r-[4px] cursor-ew-resize z-20 transition-colors ${
+                            isDraggingEnd
+                              ? 'bg-cyan-300'
+                              : isTrimmedTail
+                              ? 'bg-cyan-400/65 hover:bg-cyan-300'
+                              : 'bg-emerald-300/25 group-hover/vclip:bg-emerald-300/55 hover:!bg-cyan-300'
+                          }`}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+
+              {/* Floating Live Video Edge-Trim Timecode Pill */}
+              {activeVideoClipDrag && (() => {
+                const edgeX = timeToX(activeVideoClipDrag.edgeTime);
+                const badgeW = 104;
+                const clampedLeft = Math.max(
+                  4,
+                  Math.min(Math.max(4, trackWidth - badgeW - 4), edgeX - badgeW / 2)
+                );
+                return (
+                  <div
+                    style={{ left: `${clampedLeft}px` }}
+                    className="pointer-events-none absolute top-1 z-30 px-1.5 py-0.5 rounded bg-black/90 border border-cyan-400/70 text-cyan-200 font-mono-num text-[10px] font-semibold shadow-lg whitespace-nowrap"
+                  >
+                    {activeVideoClipDrag.label}
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
@@ -1113,17 +1532,6 @@ export const Timeline: React.FC<TimelineProps> = ({
               const clipEnd = offsetSec + trimEnd;
               const x1 = timeToX(clipStart);
               const x2 = timeToX(clipEnd);
-              const visLeft = Math.max(0, x1);
-              const visRight = Math.min(trackWidth, x2);
-              const visWidth = Math.max(0, visRight - visLeft);
-              const visTimeStart =
-                usableWidth > 0
-                  ? clampedViewStart + ((visLeft - PAD_X) / usableWidth) * viewDuration
-                  : clipStart;
-              const visTimeEnd =
-                usableWidth > 0
-                  ? clampedViewStart + ((visRight - PAD_X) / usableWidth) * viewDuration
-                  : clipEnd;
               const wfKey = isExternal
                 ? `${track.file_path || ''}#0`
                 : `${mediaFilePath}#${track.audio_index}`;
@@ -1137,7 +1545,8 @@ export const Timeline: React.FC<TimelineProps> = ({
                   track.trim_end !== undefined &&
                   track.trim_end < srcDur - 0.05) ||
                 !isSynced ||
-                cutList.length > 0;
+                cutList.length > 0 ||
+                (track.split_points?.length || 0) > 0;
               const dragBadge =
                 activeAudioDrag?.trackId === track.id ? activeAudioDrag.label : null;
 
@@ -1247,82 +1656,138 @@ export const Timeline: React.FC<TimelineProps> = ({
 
                   {/* Audio Track Right Interactive Lane */}
                   <div
+                    style={activeTool === 'razor' ? RAZOR_CURSOR_STYLE : undefined}
                     className="flex-1 min-w-0 relative overflow-hidden bg-[#0a0d14]"
                     onMouseMove={handleTrackSurfaceHover}
                     onClick={handleTrackSurfaceBackgroundClick}
                   >
-                    {/* Draggable & Trimmable Audio Clip */}
-                    {visWidth > 1 && (
-                      <div
-                        style={{
-                          left: `${visLeft}px`,
-                          width: `${visWidth}px`,
-                        }}
-                        onPointerDown={(e) => startAudioDrag(e, track, 'move')}
-                        className={`group absolute top-1 bottom-1 rounded-md border overflow-hidden select-none transition-colors ${
-                          supportsAudioEdit ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
-                        } ${
-                          isExternal
-                            ? 'bg-gradient-to-b from-emerald-500/28 to-teal-600/18 border-emerald-400/55 hover:border-emerald-300/80'
-                            : 'bg-gradient-to-b from-sky-500/28 to-cyan-600/18 border-cyan-400/50 hover:border-cyan-300/80'
-                        }`}
-                      >
-                        {/* Real FFmpeg-extracted Audio Waveform Canvas */}
-                        <AudioWaveformCanvas
-                          peaks={waveformPeaks}
-                          widthPx={visWidth}
-                          srcDur={srcDur}
-                          offsetSec={offsetSec}
-                          visTimeStart={visTimeStart}
-                          visTimeEnd={visTimeEnd}
-                          color={isExternal ? '#34d399' : '#38bdf8'}
-                        />
+                    {/* Draggable, Trimmable & Razor-Splittable Audio Clip Segments */}
+                    {computeAudioSegments(track, duration).map((seg, segIdx) => {
+                      const sx1 = timeToX(seg.start);
+                      const sx2 = timeToX(seg.end);
+                      if (sx2 < -4 || sx1 > trackWidth + 4) return null;
+                      const segVisLeft = Math.max(0, sx1);
+                      const segVisRight = Math.min(trackWidth, sx2);
+                      const segVisW = Math.max(0, segVisRight - segVisLeft);
+                      if (segVisW <= 1) return null;
+                      const segVisStart =
+                        usableWidth > 0
+                          ? clampedViewStart + ((segVisLeft - PAD_X) / usableWidth) * viewDuration
+                          : seg.start;
+                      const segVisEnd =
+                        usableWidth > 0
+                          ? clampedViewStart + ((segVisRight - PAD_X) / usableWidth) * viewDuration
+                          : seg.end;
+                      const isSegSelected =
+                        selectedItem?.kind === 'audio' &&
+                        selectedItem.trackId === track.id &&
+                        Math.abs(selectedItem.segStart - seg.start) < 0.05 &&
+                        Math.abs(selectedItem.segEnd - seg.end) < 0.05;
 
-                        {/* Clip Label + Live Offset/Trim Badge */}
-                        <div className="pointer-events-none relative z-10 h-full px-2.5 flex items-center justify-between gap-2 text-[10px]">
-                          <span className="font-medium text-white/90 truncate drop-shadow">
-                            {track.title || track.codec_name}
-                          </span>
-                          <div className="flex items-center gap-1 shrink-0 font-mono-num">
-                            {dragBadge ? (
-                              <span className="px-1.5 py-0.5 rounded bg-black/75 text-cyan-200 font-semibold">
-                                {dragBadge}
+                      return (
+                        <div
+                          key={`${track.id}_seg_${segIdx}_${Math.round(seg.start * 100)}`}
+                          style={{
+                            left: `${segVisLeft}px`,
+                            width: `${segVisW}px`,
+                            ...(activeTool === 'razor' ? RAZOR_CURSOR_STYLE : {}),
+                          }}
+                          onPointerDown={(e) => startAudioDrag(e, track, 'move')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (audioJustDraggedRef.current) return;
+                            if (activeTool === 'razor') {
+                              const parent = e.currentTarget.parentElement;
+                              if (parent) triggerRazorAtClientX(e.clientX, parent);
+                              return;
+                            }
+                            onSelectItem({
+                              kind: 'audio',
+                              trackId: track.id,
+                              segStart: seg.start,
+                              segEnd: seg.end,
+                            });
+                          }}
+                          className={`group absolute top-1 bottom-1 rounded-md border overflow-hidden select-none transition-colors ${
+                            activeTool === 'razor'
+                              ? ''
+                              : supportsAudioEdit
+                              ? 'cursor-grab active:cursor-grabbing'
+                              : 'cursor-default'
+                          } ${
+                            isSegSelected
+                              ? 'z-20 ring-1 ring-cyan-300/80 border-cyan-200 bg-cyan-500/30 shadow-[0_0_10px_rgba(34,211,238,0.28)]'
+                              : isExternal
+                              ? 'bg-gradient-to-b from-emerald-500/28 to-teal-600/18 border-emerald-400/55 hover:border-emerald-300/80'
+                              : 'bg-gradient-to-b from-sky-500/28 to-cyan-600/18 border-cyan-400/50 hover:border-cyan-300/80'
+                          }`}
+                        >
+                          {/* Real FFmpeg-extracted Audio Waveform Canvas */}
+                          <AudioWaveformCanvas
+                            peaks={waveformPeaks}
+                            widthPx={segVisW}
+                            srcDur={srcDur}
+                            offsetSec={offsetSec}
+                            visTimeStart={segVisStart}
+                            visTimeEnd={segVisEnd}
+                            color={isExternal ? '#34d399' : '#38bdf8'}
+                          />
+
+                          {/* Clip Label + Live Offset/Trim Badge */}
+                          {segVisW >= 42 && (
+                            <div className="pointer-events-none relative z-10 h-full px-2.5 flex items-center justify-between gap-2 text-[10px]">
+                              <span className="font-medium text-white/90 truncate drop-shadow">
+                                {track.title || track.codec_name}
                               </span>
-                            ) : (
-                              <>
-                                {Math.abs(offsetSec) > 0.005 && (
-                                  <span className="px-1 py-0.5 rounded bg-black/55 text-cyan-200 text-[9px]">
-                                    {offsetSec > 0 ? '+' : ''}
-                                    {offsetSec.toFixed(2)}s
+                              <div className="flex items-center gap-1 shrink-0 font-mono-num">
+                                {dragBadge && seg.isFirst ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-black/75 text-cyan-200 font-semibold">
+                                    {dragBadge}
                                   </span>
+                                ) : (
+                                  <>
+                                    {seg.isFirst && Math.abs(offsetSec) > 0.005 && (
+                                      <span className="px-1 py-0.5 rounded bg-black/55 text-cyan-200 text-[9px]">
+                                        {offsetSec > 0 ? '+' : ''}
+                                        {offsetSec.toFixed(2)}s
+                                      </span>
+                                    )}
+                                    {segVisW >= 88 && (
+                                      <span className="text-[9px] text-zinc-200/80 hidden sm:inline">
+                                        {formatTimecode(Math.max(0, seg.end - seg.start), false)}
+                                      </span>
+                                    )}
+                                  </>
                                 )}
-                                <span className="text-[9px] text-zinc-200/80 hidden sm:inline">
-                                  {formatTimecode(trimEnd - trimStart, false)}
-                                </span>
-                              </>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Left Edge Trim Handle (on first segment) */}
+                          {activeTool === 'select' && supportsAudioEdit && seg.isFirst && x1 >= -2 && (
+                            <div
+                              onPointerDown={(e) => startAudioDrag(e, track, 'trim-start')}
+                              onClick={(e) => e.stopPropagation()}
+                              className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-cyan-300/35 hover:bg-cyan-300/90 transition-colors z-20"
+                              title={t('tl.audioTrimStartTitle')}
+                            />
+                          )}
+
+                          {/* Right Edge Trim Handle (on last segment) */}
+                          {activeTool === 'select' &&
+                            supportsAudioEdit &&
+                            seg.isLast &&
+                            x2 <= trackWidth + 2 && (
+                              <div
+                                onPointerDown={(e) => startAudioDrag(e, track, 'trim-end')}
+                                onClick={(e) => e.stopPropagation()}
+                                className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-cyan-300/35 hover:bg-cyan-300/90 transition-colors z-20"
+                                title={t('tl.audioTrimEndTitle')}
+                              />
                             )}
-                          </div>
                         </div>
-
-                        {/* Left Edge Trim Handle */}
-                        {supportsAudioEdit && x1 >= -2 && (
-                          <div
-                            onPointerDown={(e) => startAudioDrag(e, track, 'trim-start')}
-                            className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-cyan-300/35 hover:bg-cyan-300/90 transition-colors z-20"
-                            title={t('tl.audioTrimStartTitle')}
-                          />
-                        )}
-
-                        {/* Right Edge Trim Handle */}
-                        {supportsAudioEdit && x2 <= trackWidth + 2 && (
-                          <div
-                            onPointerDown={(e) => startAudioDrag(e, track, 'trim-end')}
-                            className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-cyan-300/35 hover:bg-cyan-300/90 transition-colors z-20"
-                            title={t('tl.audioTrimEndTitle')}
-                          />
-                        )}
-                      </div>
-                    )}
+                      );
+                    })}
 
                     {/* Global Synced Cut Overlays (shown when audio track is linked to video cuts) */}
                     {isSynced &&
@@ -1563,6 +2028,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                 </div>
 
                 <div
+                  style={activeTool === 'razor' ? RAZOR_CURSOR_STYLE : undefined}
                   className="flex-1 min-w-0 relative overflow-hidden bg-[#0c0a12]"
                   onMouseMove={handleTrackSurfaceHover}
                   onClick={handleTrackSurfaceBackgroundClick}
@@ -1594,23 +2060,35 @@ export const Timeline: React.FC<TimelineProps> = ({
                         <div
                           role="button"
                           tabIndex={0}
+                          style={activeTool === 'razor' ? RAZOR_CURSOR_STYLE : undefined}
                           onClick={(e) => {
                             e.stopPropagation();
                             if (mosaicJustDraggedRef.current) return;
+                            if (activeTool === 'razor') {
+                              const lane = e.currentTarget.parentElement?.parentElement;
+                              if (lane) triggerRazorAtClientX(e.clientX, lane);
+                              return;
+                            }
+                            onSelectItem({ kind: 'mosaic', trackId: mt.id });
                             onSelectMosaicTrack?.(mt.id, true);
                           }}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
+                              onSelectItem({ kind: 'mosaic', trackId: mt.id });
                               onSelectMosaicTrack?.(mt.id, true);
                             }
                           }}
                           title={`${mt.name} (${formatTimecode(mt.startTime, false)} → ${formatTimecode(mt.endTime, false)})`}
-                          className={`absolute inset-0 rounded-md border px-2 flex items-center justify-between gap-1 text-[10px] font-medium overflow-hidden cursor-pointer transition-colors ${
+                          className={`absolute inset-0 rounded-md border px-2 flex items-center justify-between gap-1 text-[10px] font-medium overflow-hidden transition-colors ${
+                            activeTool === 'razor' ? '' : 'cursor-pointer'
+                          } ${
                             !mt.enabled
                               ? 'bg-zinc-700/30 border-zinc-600/40 text-zinc-500 opacity-50'
-                              : isSel || isDraggingThis
-                              ? 'bg-amber-500/35 border-amber-300 text-amber-50 shadow-[0_0_10px_rgba(251,191,36,0.35)]'
+                              : isSel ||
+                                isDraggingThis ||
+                                (selectedItem?.kind === 'mosaic' && selectedItem.trackId === mt.id)
+                              ? 'bg-amber-500/35 border-amber-300 ring-1 ring-amber-300/70 text-amber-50 shadow-[0_0_10px_rgba(251,191,36,0.35)]'
                               : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/50 text-amber-200'
                           }`}
                         >
@@ -1623,7 +2101,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                         </div>
 
                         {/* Left Edge Trim Handle */}
-                        {onUpdateMosaicTrackTimeline && rawX1 >= -2 && (
+                        {activeTool === 'select' && onUpdateMosaicTrackTimeline && rawX1 >= -2 && (
                           <div
                             onPointerDown={(e) => startMosaicTrimDrag(e, mt, 'trim-start')}
                             onClick={(e) => e.stopPropagation()}
@@ -1653,7 +2131,9 @@ export const Timeline: React.FC<TimelineProps> = ({
                         )}
 
                         {/* Right Edge Trim Handle */}
-                        {onUpdateMosaicTrackTimeline && rawX2 <= trackWidth + 2 && (
+                        {activeTool === 'select' &&
+                          onUpdateMosaicTrackTimeline &&
+                          rawX2 <= trackWidth + 2 && (
                           <div
                             onPointerDown={(e) => startMosaicTrimDrag(e, mt, 'trim-end')}
                             onClick={(e) => e.stopPropagation()}
@@ -1722,9 +2202,23 @@ export const Timeline: React.FC<TimelineProps> = ({
             style={{ left: `${TRACK_HEADER_W}px` }}
             className="pointer-events-none absolute top-0 bottom-0 right-0 z-30 overflow-hidden"
           >
-            {/* Hover / Skimmer Needle */}
+            {/* Hover / Skimmer / Razor Full-Height Needle */}
             {hoverTime !== null && hoverX >= 0 && hoverX <= trackWidth && (
-              skimmingEnabled ? (
+              activeTool === 'razor' ? (
+                <>
+                  <div
+                    style={{ left: `${hoverX - 1}px` }}
+                    className="absolute top-[22px] bottom-0 w-[2px] bg-rose-400 shadow-[0_0_10px_rgba(244,63,94,0.85)]"
+                  />
+                  <div
+                    style={{ left: `${Math.max(2, Math.min(trackWidth - 78, hoverX - 36))}px` }}
+                    className="absolute top-[2px] px-1.5 py-0.5 rounded bg-rose-500 text-white font-mono-num text-[9px] font-bold shadow-lg whitespace-nowrap flex items-center gap-0.5"
+                  >
+                    <Scissors className="w-2.5 h-2.5" />
+                    <span>{formatTimecode(hoverTime, true)}</span>
+                  </div>
+                </>
+              ) : skimmingEnabled ? (
                 <>
                   <div
                     style={{ left: `${hoverX - 1}px` }}

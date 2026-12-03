@@ -1293,6 +1293,7 @@ mod tests {
                     mask_bits: None,
                 }],
             }],
+            video_clips: vec![],
         };
 
         let active_pid = Arc::new(Mutex::new(None));
