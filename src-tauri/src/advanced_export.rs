@@ -459,7 +459,8 @@ pub async fn run_advanced_export(
     let mut primary_input_args: Vec<String> = Vec::new();
     let mut single_seg_dur: Option<f64> = None;
 
-    if crate::exporter::has_active_mosaics(req) {
+    let has_mosaics = crate::exporter::has_active_mosaics(req);
+    if has_mosaics {
         let concat_path = crate::exporter::build_mosaic_concat_manifest(
             app,
             ffmpeg,
@@ -1112,7 +1113,7 @@ pub async fn run_advanced_export(
                         req.total_source_duration,
                         false,
                     );
-                    if needs_filter {
+                    if needs_filter || has_mosaics || req.kept_segments.len() > 1 {
                         let raw_idx = ensure_raw_source(
                             &mut args,
                             &mut next_input_idx,
@@ -1518,20 +1519,16 @@ async fn run_ffmpeg_pass(
 
     let stderr_handle = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
-        let mut tail = std::collections::VecDeque::with_capacity(64);
+        let mut tail = std::collections::VecDeque::with_capacity(128);
         let mut total_lines: usize = 0;
         while let Ok(Some(line)) = reader.next_line().await {
             total_lines += 1;
-            if tail.len() >= 60 {
+            if tail.len() >= 120 {
                 tail.pop_front();
             }
             tail.push_back(line);
         }
-        let mut out: Vec<String> = tail.into_iter().collect();
-        if total_lines > 60 {
-            out.insert(0, format!("... (已省略前 {} 行日志，仅保留末尾关键错误) ...", total_lines - 60));
-        }
-        out.join("\n")
+        crate::exporter::summarize_ffmpeg_stderr(tail.into_iter().collect(), total_lines)
     });
 
     let mut reader = BufReader::new(stdout).lines();

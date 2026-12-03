@@ -7,6 +7,24 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.0.6] - 2026-12-03
+
+### English
+- **Fixed: dynamic-mosaic export finished but the mosaicked section was unplayable (and the original `FFmpeg export failed ... invalid dropping` error)**:
+  - Root cause 1: the mosaic decoder passed `-vsync cfr`, which was removed in FFmpeg 9.x. The decoder exited immediately, its exit status was ignored, and a 0-frame clip was spliced in, corrupting timestamps (`PTS 4427218577...invalid dropping`) and failing the mux. Now uses `-fps_mode cfr`, and decoder exit status / zero-frame output are checked (real error is reported, VideoToolbox falls back to software).
+  - Root cause 2: re-encoded mosaic clips were spliced between untouched source packets. The two bitstreams have different parameter sets / packaging, so the mosaicked section could not be decoded (`No ref lists in the SPS`, `Invalid NAL unit size`). Now every kept range of a mosaic export is rendered by a single encoder (no mixed splicing) in both normal and Advanced Export; exports without mosaics remain lossless stream-copy. Note: with mosaics the video track of kept ranges is fully re-encoded.
+  - Mosaic clip audio/subtitle input now uses `-seek2any 1` for clean alignment; full-file mosaic exports copy untouched audio continuously from the source file.
+- **Clearer export errors**: repetitive FFmpeg timestamp warnings are collapsed and the fatal error is shown first; an error toast now has a one-click "copy log" button.
+
+### 中文
+- **修复：动态打码导出“成功”但打码那一段整段无法播放（以及导出时报 `FFmpeg 导出失败 ... invalid dropping` 的错误）**：
+  - 根因 1：打码解码进程使用了 FFmpeg 9.x 已移除的 `-vsync cfr`，解码进程立即退出且退出状态被忽略，导致拼入 0 帧片段、时间戳损坏（`PTS 4427218577... invalid dropping`）并在封装阶段失败。现已改用 `-fps_mode cfr`，并校验解码进程退出状态与零帧输出（报出真实错误，VideoToolbox 失败时自动回退软件解码）。
+  - 根因 2：重编码的打码片段被夹在原片未改动的码流之间拼接，两者参数集/封装格式不一致，导致打码段无法解码（`No ref lists in the SPS`、`Invalid NAL unit size`）。现在有打码时，每个保留区间统一由同一个编码器输出（普通导出与进阶导出均适用），不再混拼；无打码的导出仍为无损直拷。注意：有打码时保留区间的视频轨会整段重新编码。
+  - 打码片段的音频/字幕输入增加 `-seek2any 1` 以保证对齐；整片打码导出时，未编辑音轨直接从完整源文件连续拷贝。
+- **更清晰的导出报错**：折叠重复的 FFmpeg 时间戳告警并把致命错误放在最前，导出失败提示新增一键复制日志按钮。
+
+---
+
 ## [2.0.5] - 2026-12-03
 
 ### English

@@ -1,5 +1,5 @@
-import React from 'react';
-import { CheckCircle2, FolderOpen, XCircle, Loader2, AlertTriangle } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { CheckCircle2, FolderOpen, XCircle, Loader2, AlertTriangle, Copy, Check } from 'lucide-react';
 import type { ExportProgressEvent } from '../types/media';
 import { formatBytes, formatTimecode } from '../utils/timecode';
 import { useI18n } from '../i18n';
@@ -57,6 +57,12 @@ export const ExportProgressBar: React.FC<ExportProgressBarProps> = ({
   onDismiss,
 }) => {
   const { t } = useI18n();
+  const [copiedError, setCopiedError] = useState(false);
+
+  useEffect(() => {
+    setCopiedError(false);
+  }, [progress?.message, progress?.status]);
+
   if (!progress) return null;
 
   const isRunning = progress.status === 'running';
@@ -208,6 +214,21 @@ export const ExportProgressBar: React.FC<ExportProgressBarProps> = ({
           >
             <FolderOpen className="w-3.5 h-3.5" />
             <span>{t('export.reveal')}</span>
+          </button>
+        )}
+        {isError && progress.message && (
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard?.writeText(progress.message).then(() => {
+                setCopiedError(true);
+                window.setTimeout(() => setCopiedError(false), 1500);
+              }).catch(() => {});
+            }}
+            title={progress.message}
+            className="h-7 w-7 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/35 text-rose-100 flex items-center justify-center cursor-pointer transition-colors"
+          >
+            {copiedError ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
           </button>
         )}
         {!isRunning && (

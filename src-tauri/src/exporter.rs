@@ -407,13 +407,14 @@ impl ExportManager {
                 video_meta.fps,
             );
             let pieces = if has_mosaics {
-                split_smart_plan_for_mosaics(
+                let split = split_smart_plan_for_mosaics(
                     base_pieces,
                     &req.mosaic_tracks,
                     &keyframes,
                     req.total_source_duration,
                     video_meta.fps,
-                )
+                );
+                homogenize_plan_for_mosaics(split, &keyframes)
             } else {
                 base_pieces
             };
@@ -807,6 +808,20 @@ impl ExportManager {
             }
         }
 
+        // For full-file mosaic exports, register the raw source before any -filter_complex / -map
+        // so untouched audio tracks copy continuously from the uncut file instead of ffconcat chunks.
+        if req.is_full_file
+            && has_mosaics
+            && internal_filtered_pads.iter().any(|p| p.is_none())
+        {
+            ensure_raw_source(
+                &mut args,
+                &mut next_input_idx,
+                &mut raw_source_input_idx,
+                &req.input_path,
+            );
+        }
+
         let mut external_filtered_pads: Vec<Option<String>> = Vec::new();
         for (i, ext_a) in req.external_audio_tracks.iter().enumerate() {
             let Some(in_idx) = ext_audio_input_indices.get(i).copied().flatten() else {
@@ -1017,8 +1032,13 @@ impl ExportManager {
                     args.push("5".into());
                 }
             } else {
+                let audio_in_idx = if req.is_full_file && has_mosaics {
+                    raw_source_input_idx.unwrap_or(0)
+                } else {
+                    0
+                };
                 args.push("-map".into());
-                args.push(format!("0:a:{}", track.audio_index));
+                args.push(format!("{audio_in_idx}:a:{}", track.audio_index));
                 args.push(format!("-c:a:{out_audio_idx}"));
                 args.push("copy".into());
             }
@@ -1336,20 +1356,16 @@ impl ExportManager {
 
         let stderr_handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
-            let mut tail = std::collections::VecDeque::with_capacity(64);
+            let mut tail = std::collections::VecDeque::with_capacity(128);
             let mut total_lines: usize = 0;
             while let Ok(Some(line)) = reader.next_line().await {
                 total_lines += 1;
-                if tail.len() >= 60 {
+                if tail.len() >= 120 {
                     tail.pop_front();
                 }
                 tail.push_back(line);
             }
-            let mut out: Vec<String> = tail.into_iter().collect();
-            if total_lines > 60 {
-                out.insert(0, format!("... (已省略前 {} 行日志，仅保留末尾关键错误) ...", total_lines - 60));
-            }
-            out.join("\n")
+            summarize_ffmpeg_stderr(tail.into_iter().collect(), total_lines)
         });
 
         let mut reader = BufReader::new(stdout).lines();
@@ -1856,6 +1872,98 @@ impl ExportManager {
     }
 }
 
+/// Collapses noisy repetitive FFmpeg timestamp warnings and surfaces fatal errors at the top
+/// so compact error toasts immediately show the root cause while preserving tail context.
+pub(crate) fn summarize_ffmpeg_stderr(lines: Vec<String>, total_lines: usize) -> String {
+    let is_noisy_ts_warn = |line: &str| {
+        line.contains("invalid dropping")
+            || line.contains("Non-monotonic DTS")
+            || line.contains("Estimating duration from bitrate")
+    };
+    let is_fatal_line = |line: &str| {
+        if is_noisy_ts_warn(line) {
+            return false;
+        }
+        let low = line.to_lowercase();
+        low.contains("error")
+            || low.contains("invalid argument")
+            || low.contains("impossible")
+            || low.contains("can't")
+            || low.contains("failed")
+            || low.contains("unrecognized")
+            || low.contains("option not found")
+            || low.contains("no such file")
+            || low.contains("permission denied")
+            || low.contains("not supported")
+            || low.contains("unknown")
+    };
+
+    let kept_len = lines.len();
+    let mut collapsed: Vec<String> = Vec::with_capacity(kept_len);
+    let mut noisy_count: usize = 0;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_noisy_ts_warn(trimmed) {
+            noisy_count += 1;
+            if noisy_count <= 2 {
+                collapsed.push(trimmed.to_string());
+            } else if noisy_count == 3 {
+                collapsed.push(String::new()); // placeholder for collapsed count
+            }
+        } else {
+            collapsed.push(trimmed.to_string());
+        }
+    }
+
+    if noisy_count > 2 {
+        let suppressed = noisy_count - 2;
+        if let Some(slot) = collapsed.iter_mut().find(|s| s.is_empty()) {
+            *slot = format!("... (已折叠 {suppressed} 条重复时间戳警告) ...");
+        }
+    }
+
+    let fatal_tail: Vec<String> = collapsed
+        .iter()
+        .filter(|l| is_fatal_line(l))
+        .rev()
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    let mut out: Vec<String> = Vec::new();
+    if !fatal_tail.is_empty() {
+        let already_first = collapsed
+            .first()
+            .map(|first| fatal_tail.first().map(|f| f == first).unwrap_or(false))
+            .unwrap_or(false);
+        if !already_first {
+            out.extend(fatal_tail);
+        }
+    }
+
+    if total_lines > kept_len {
+        out.push(format!(
+            "... (已省略前 {} 行日志，仅保留末尾关键错误) ...",
+            total_lines - kept_len
+        ));
+    }
+
+    for line in collapsed {
+        if !out.contains(&line) || !is_fatal_line(&line) {
+            out.push(line);
+        }
+    }
+
+    out.join("\n")
+}
+
 pub(crate) fn meta_is_10bit(meta: &SmartCutVideoMeta) -> bool {
     meta.pix_fmt
         .as_deref()
@@ -2095,6 +2203,40 @@ fn split_smart_plan_for_mosaics(
     out
 }
 
+/// Mosaic exports must NOT splice VideoToolbox/libx265 re-encoded clips between untouched source
+/// packets: the two bitstreams carry different parameter sets / packaging, and the concatenated
+/// stream becomes undecodable ("No ref lists in the SPS", "Invalid NAL unit size").
+/// Instead every kept range is rendered by ONE encoder; contiguous pieces are merged into a single clip.
+fn homogenize_plan_for_mosaics(
+    plan: Vec<SmartPiece>,
+    keyframes: &[f64],
+) -> Vec<SmartPiece> {
+    let mut ranges: Vec<(f64, f64)> = Vec::new();
+    for piece in plan {
+        let (s, e) = match piece {
+            SmartPiece::CopySource { start, end } => (start, end),
+            SmartPiece::ReencodeClip { start, duration, .. } => (start, start + duration),
+        };
+        if let Some(last) = ranges.last_mut() {
+            if (s - last.1).abs() < 0.12 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        ranges.push((s, e));
+    }
+    ranges
+        .into_iter()
+        .filter(|(s, e)| e - s > 0.03)
+        .map(|(s, e)| SmartPiece::ReencodeClip {
+            seek_base: last_keyframe_before(s + 0.04, keyframes).unwrap_or(0.0),
+            start: s,
+            duration: e - s,
+            has_mosaic: true,
+        })
+        .collect()
+}
+
 /// Pre-render ONLY mosaicked GOP clips into an `ffconcat` manifest for Advanced Export so all
 /// scaling, tonemapping, target-size 2-pass, audio mixing & subtitle logic stays 100% intact.
 #[allow(clippy::too_many_arguments)]
@@ -2156,12 +2298,15 @@ pub(crate) async fn build_mosaic_concat_manifest(
         req.total_source_duration,
         video_meta.fps,
     );
-    let pieces = split_smart_plan_for_mosaics(
-        base_pieces,
-        &req.mosaic_tracks,
+    let pieces = homogenize_plan_for_mosaics(
+        split_smart_plan_for_mosaics(
+            base_pieces,
+            &req.mosaic_tracks,
+            &keyframes,
+            req.total_source_duration,
+            video_meta.fps,
+        ),
         &keyframes,
-        req.total_source_duration,
-        video_meta.fps,
     );
 
     let mosaic_total = pieces
@@ -3007,6 +3152,60 @@ mod tests {
             assert_eq!(resolve_hw_smart_encoder("h264", true), None);
             assert_eq!(resolve_hw_smart_encoder("av1", true), None);
         }
+    }
+
+    #[test]
+    fn test_homogenize_plan_merges_pieces_into_single_encoder_clip() {
+        let plan = vec![
+            SmartPiece::CopySource { start: 0.0, end: 5.62 },
+            SmartPiece::ReencodeClip { seek_base: 5.62, start: 5.62, duration: 6.6, has_mosaic: true },
+            SmartPiece::CopySource { start: 12.23, end: 30.2 },
+        ];
+        let kfs = vec![0.0, 5.62, 12.23];
+        let out = homogenize_plan_for_mosaics(plan, &kfs);
+        assert_eq!(out.len(), 1, "{out:?}");
+        match &out[0] {
+            SmartPiece::ReencodeClip { start, duration, has_mosaic, .. } => {
+                assert!(*has_mosaic);
+                assert!(start.abs() < 0.01);
+                assert!((*duration - 30.2).abs() < 0.01);
+            }
+            _ => panic!("expected single re-encode clip"),
+        }
+    }
+
+    #[test]
+    fn test_summarize_ffmpeg_stderr_surfaces_fatal_error_above_dropping_spam() {
+        let mut lines = Vec::new();
+        for i in 0..80 {
+            lines.push(format!(
+                "[aist#0:1/aac @ 0x117e0d4e0] PTS 442721857769272192, next:{} invalid dropping st:1",
+                6271990 + i
+            ));
+        }
+        lines.push("[matroska @ 0x12e313ae0] Can't write packet with unknown timestamp".into());
+        lines.push("[out#0/matroska @ 0x6000002dc180] Error muxing a packet".into());
+
+        let summary = summarize_ffmpeg_stderr(lines, 140);
+        let out_lines: Vec<&str> = summary.lines().collect();
+        assert!(
+            out_lines.len() >= 3,
+            "expected summary + context lines, got: {summary}"
+        );
+        assert!(
+            out_lines[0].contains("Can't write packet with unknown timestamp"),
+            "first line should surface fatal error, got: {}",
+            out_lines[0]
+        );
+        assert!(
+            out_lines[1].contains("Error muxing a packet"),
+            "second line should surface muxer error, got: {}",
+            out_lines[1]
+        );
+        assert!(
+            summary.contains("已折叠 78 条重复时间戳警告"),
+            "expected collapsed warning count, got: {summary}"
+        );
     }
 }
 

@@ -651,7 +651,7 @@ async fn encode_mosaic_clip_with_encoder(
         "-an".into(),
         "-sn".into(),
         "-dn".into(),
-        "-vsync".into(),
+        "-fps_mode".into(),
         "cfr".into(),
         "-r".into(),
         format!("{fps:.6}"),
@@ -694,12 +694,17 @@ async fn encode_mosaic_clip_with_encoder(
         "pipe:0".into(),
     ];
 
-    // Seek Input 1 directly before -i so we never place an output-level -ss that would trim pipe:0 rawvideo.
+    // Seek Input 1 directly before -i with -seek2any 1 so audio/subtitles align cleanly without keyframe snapback.
+    enc_args.extend(["-seek2any".into(), "1".into()]);
     if start > 0.001 {
         enc_args.extend(["-ss".into(), format!("{start:.6}")]);
     }
-    enc_args.extend(["-i".into(), req.input_path.clone()]);
-    enc_args.extend(["-t".into(), format!("{clip_dur:.6}")]);
+    enc_args.extend([
+        "-t".into(),
+        format!("{clip_dur:.6}"),
+        "-i".into(),
+        req.input_path.clone(),
+    ]);
 
     enc_args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a?".into()]);
     if req.keep_subtitles && !req.subtitle_codecs.is_empty() {
@@ -962,7 +967,10 @@ async fn encode_mosaic_clip_with_encoder(
     }
 
     drop(enc_in);
-    let _ = dec_child.wait().await;
+    let dec_output = dec_child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("等待打码解码进程失败: {e}"))?;
     let enc_output = enc_child
         .wait_with_output()
         .await
@@ -972,8 +980,19 @@ async fn encode_mosaic_clip_with_encoder(
     if *cancelled.lock() {
         return Err("导出已取消".to_string());
     }
+    if !dec_output.status.success() {
+        let dec_stderr = String::from_utf8_lossy(&dec_output.stderr);
+        return Err(format!("打码片段解码失败: {}", dec_stderr.trim()));
+    }
     if let Some(e) = pipe_err {
         return Err(e);
+    }
+    if frame_idx == 0 {
+        let dec_stderr = String::from_utf8_lossy(&dec_output.stderr);
+        return Err(format!(
+            "打码片段未解码出任何视频帧 (start={start:.3}s, dur={clip_dur:.3}s): {}",
+            dec_stderr.trim()
+        ));
     }
     if !enc_output.status.success() {
         let stderr = String::from_utf8_lossy(&enc_output.stderr);
@@ -1076,5 +1095,257 @@ mod tests {
             apply_mosaics_yuv420p8(&mut copy, w, h, &[track], 1.0, false);
             assert_eq!(copy[2 * w + 2], orig_corner, "{style} must not touch outside ellipse");
         }
+    }
+
+    #[tokio::test]
+    async fn test_encode_mosaic_clip_and_concat_on_ffmpeg() {
+        let Some(ffmpeg) = crate::bins::find_binary("ffmpeg") else {
+            return;
+        };
+        let Some(ffprobe) = crate::bins::find_binary("ffprobe") else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("hdrcut_mosaic_e2e_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_mp4 = dir.join("src.mp4");
+        let clip_mov = dir.join("clip.mov");
+        let concat_txt = dir.join("list.ffconcat");
+        let out_mkv = dir.join("out.mkv");
+        let out_mp4 = dir.join("out.mp4");
+
+        // Create a 6s 10-bit HEVC + AAC MP4 fixture
+        let gen_status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=6",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-crf",
+                "24",
+                "-x265-params",
+                "keyint=30:min-keyint=30:scenecut=0",
+                "-tag:v",
+                "hvc1",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                src_mp4.to_str().unwrap(),
+            ])
+            .status()
+            .expect("spawn ffmpeg fixture generator");
+        assert!(gen_status.success(), "fixture generation failed");
+
+        let meta = crate::exporter::SmartCutVideoMeta {
+            codec_name: "hevc".into(),
+            fps: 30.0,
+            width: 320,
+            height: 180,
+            pix_fmt: Some("yuv420p10le".into()),
+            color_space: Some("bt709".into()),
+            color_transfer: Some("bt709".into()),
+            color_primaries: Some("bt709".into()),
+            color_range: Some("tv".into()),
+            time_base_den: 15360,
+            master_display: None,
+            max_cll: None,
+            format_name: "mov,mp4".into(),
+        };
+
+        let req = crate::exporter::ExportRequest {
+            input_path: src_mp4.to_string_lossy().to_string(),
+            output_path: out_mkv.to_string_lossy().to_string(),
+            output_format: "mkv".into(),
+            total_source_duration: 6.0,
+            is_full_file: true,
+            kept_segments: vec![],
+            keep_audio_tracks: vec![],
+            external_audio_tracks: vec![],
+            mixed_audio_tracks: vec![],
+            keep_subtitles: false,
+            subtitle_codecs: vec![],
+            subtitle_tracks: vec![],
+            smart_cut: true,
+            keyframes: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            video_meta: Some(meta.clone()),
+            advanced: None,
+            mosaic_tracks: vec![MosaicTrack {
+                id: "m1".into(),
+                name: "test".into(),
+                class_label: None,
+                enabled: true,
+                style: "pixelate".into(),
+                shape: "rect".into(),
+                intensity: 50.0,
+                feather: 0.0,
+                padding: 0.0,
+                solid_color: "#000000".into(),
+                start_time: 1.5,
+                end_time: 3.5,
+                keyframes: vec![MosaicKeyframe {
+                    time: 2.0,
+                    x: 0.25,
+                    y: 0.25,
+                    w: 0.3,
+                    h: 0.3,
+                    confidence: 1.0,
+                    is_manual: true,
+                }],
+            }],
+        };
+
+        let active_pid = Arc::new(Mutex::new(None));
+        let cancelled = Arc::new(Mutex::new(false));
+        encode_mosaic_clip(
+            &ffmpeg,
+            &req,
+            &meta,
+            1.0,
+            1.0,
+            2.966667,
+            "mov",
+            &clip_mov,
+            &active_pid,
+            &cancelled,
+        )
+        .await
+        .expect("encode_mosaic_clip should succeed");
+
+        let clip_probe = std::process::Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_packets",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-of",
+                "csv=p=0",
+                clip_mov.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let clip_pkts: usize = String::from_utf8_lossy(&clip_probe.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        assert!(clip_pkts >= 60, "expected >=60 video packets in clip, got {clip_pkts}");
+
+        let ffconcat_body = format!(
+            "ffconcat version 1.0\nfile '{}'\noutpoint 1.000000\nfile '{}'\nfile '{}'\ninpoint 4.000000\n",
+            src_mp4.to_string_lossy().replace('\'', "'\\''"),
+            clip_mov.to_string_lossy().replace('\'', "'\\''"),
+            src_mp4.to_string_lossy().replace('\'', "'\\''"),
+        );
+        std::fs::write(&concat_txt, ffconcat_body).unwrap();
+
+        let mkv_status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-auto_convert",
+                "1",
+                "-i",
+                concat_txt.to_str().unwrap(),
+                "-i",
+                src_mp4.to_str().unwrap(),
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+                "-map",
+                "1:a:0",
+                "-c:a:0",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-max_interleave_delta",
+                "0",
+                "-f",
+                "matroska",
+                out_mkv.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(mkv_status.success(), "ffconcat MKV mux should succeed");
+
+        let mp4_status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-auto_convert",
+                "1",
+                "-i",
+                concat_txt.to_str().unwrap(),
+                "-i",
+                src_mp4.to_str().unwrap(),
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+                "-tag:v",
+                "hvc1",
+                "-map",
+                "1:a:0",
+                "-c:a:0",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-max_interleave_delta",
+                "0",
+                "-f",
+                "mp4",
+                out_mp4.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(mp4_status.success(), "ffconcat MP4 mux should succeed");
+
+        for out_file in [&out_mkv, &out_mp4] {
+            let probe = std::process::Command::new(&ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-count_packets",
+                    "-show_entries",
+                    "stream=codec_type,nb_read_packets",
+                    "-of",
+                    "compact",
+                    out_file.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&probe.stdout);
+            assert!(text.contains("codec_type=video"), "missing video stream in {:?}", out_file);
+            assert!(text.contains("codec_type=audio"), "missing audio stream in {:?}", out_file);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
