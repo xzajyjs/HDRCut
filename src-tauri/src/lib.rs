@@ -127,6 +127,25 @@ async fn player_load(
 }
 
 #[tauri::command]
+async fn player_load_timeline(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    segments: Vec<mpv_player::TimelinePlaySegment>,
+    hdr_format: Option<String>,
+    start_time: Option<f64>,
+    start_paused: Option<bool>,
+) -> Result<(), String> {
+    let player = state.player.clone();
+    tokio::task::spawn_blocking(move || {
+        player.ensure_initialized(&app, &window)?;
+        player.load_timeline(&window, &segments, hdr_format.as_deref(), start_time, start_paused)
+    })
+    .await
+    .map_err(|e| format!("加载多段无缝时间轴异常: {e}"))?
+}
+
+#[tauri::command]
 async fn player_stop(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -589,6 +608,7 @@ pub fn run() {
             player_init,
             player_set_bounds,
             player_load,
+            player_load_timeline,
             player_stop,
             player_toggle_pause,
             player_set_pause,

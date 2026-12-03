@@ -7,6 +7,22 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.5.1] - 2026-12-03
+
+### English
+- **0 ms Gapless Multi-Clip Playback via Native `libmpv` EDL (`edl://`)**:
+  - Replaced JavaScript IPC file-switching at clip boundaries with `libmpv`'s built-in C-level **`edl://` virtual timeline demuxer** (`player_load_timeline`, UTF-8 byte-length encoded, with `gapless-audio=yes` and `prefetch-playlist=yes`), eliminating playback freezes, decoder re-init stutter, and audio pops when playing across appended video clips (including mixed HEVC/H.264 codecs & resolutions) or deleted split segments.
+  - Scrubbing, Final Cut Pro–style skimming (`S`), and live GPU mosaic preview now seek natively across all clips with zero file reloads.
+  - Fixed internal audio audibility window duration so appended clips keep full audio playback past the first clip's duration.
+
+### 中文
+- **彻底消除多视频拼接处播放卡顿：切换至 `libmpv` 原生 `edl://` 无缝时间轴引擎**：
+  - 将原先在 JS 侧监听播放位置再 IPC 切换文件的方案，全面升级为 `libmpv` C 层内置的 **`edl://` 虚拟时间轴解复用器**（新增 `player_load_timeline`，严格按 UTF-8 字节长度编码中文路径，并开启 `gapless-audio=yes` 与 `prefetch-playlist=yes`），在多视频拼接处（含异构 HEVC/H.264 编码与不同分辨率）及删段跳切处实现 **0ms 零卡顿、零黑闪、零爆音** 丝滑过渡。
+  - 跨视频拖拽进度条、悬停浏览预览（Skimming）与实时 GPU 打码预览全部在 `libmpv` 原生统一时间轴内瞬间定位，不再重复开关文件。
+  - 同步修复多视频追加后音频静音门限沿用首段时长的问题，确保后续追加片段声音完整播放。
+
+---
+
 ## [2.5.0] - 2026-12-03
 
 ### English

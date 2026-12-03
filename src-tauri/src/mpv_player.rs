@@ -458,6 +458,60 @@ impl Default for MpvPlayer {
     }
 }
 
+#[derive(Deserialize, Clone, Debug)]
+pub struct TimelinePlaySegment {
+    pub file_path: String,
+    pub source_start: f64,
+    pub source_end: f64,
+    #[serde(default)]
+    pub source_duration: f64,
+}
+
+/// Builds a native libmpv `edl://` URI (using exact UTF-8 byte lengths) for 0ms gapless C-level
+/// playback across multi-clip timelines, head/tail trims, and deleted segments.
+/// Contiguous segments of the same file are merged first, and a single untrimmed full file
+/// passes through as a plain path.
+pub fn build_mpv_timeline_uri(segments: &[TimelinePlaySegment]) -> Option<String> {
+    let mut merged: Vec<TimelinePlaySegment> = Vec::new();
+    for seg in segments {
+        if seg.file_path.is_empty() || seg.source_end <= seg.source_start + 0.02 {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if last.file_path == seg.file_path
+                && (seg.source_start - last.source_end).abs() < 0.05
+            {
+                last.source_end = last.source_end.max(seg.source_end);
+                continue;
+            }
+        }
+        merged.push(seg.clone());
+    }
+    if merged.is_empty() {
+        return None;
+    }
+
+    if merged.len() == 1 {
+        let s = &merged[0];
+        let full_head = s.source_start <= 0.02;
+        let full_tail = s.source_duration > 0.05 && s.source_end >= s.source_duration - 0.05;
+        if full_head && full_tail {
+            return Some(s.file_path.clone());
+        }
+    }
+
+    let parts: Vec<String> = merged
+        .iter()
+        .map(|s| {
+            let start = s.source_start.max(0.0);
+            let dur = (s.source_end - start).max(0.05);
+            // mpv EDL spec requires exact UTF-8 byte length for `%<len>%<path>`
+            format!("%{}%{},{:.6},{:.6}", s.file_path.len(), s.file_path, start, dur)
+        })
+        .collect();
+    Some(format!("edl://{}", parts.join(";")))
+}
+
 impl MpvPlayer {
     pub fn new() -> Self {
         Self {
@@ -653,6 +707,19 @@ impl MpvPlayer {
                 });
             }
         }
+    }
+
+    pub fn load_timeline(
+        &self,
+        window: &WebviewWindow,
+        segments: &[TimelinePlaySegment],
+        hdr_format: Option<&str>,
+        start_time: Option<f64>,
+        start_paused: Option<bool>,
+    ) -> Result<(), String> {
+        let uri = build_mpv_timeline_uri(segments)
+            .ok_or_else(|| "时间轴没有可播放的视频片段".to_string())?;
+        self.load_file(window, &uri, hdr_format, start_time, start_paused)
     }
 
     pub fn load_file(
@@ -1234,6 +1301,8 @@ fn init_mpv_instance_macos(lib: &LibMpv) -> Result<MpvHandle, String> {
     let _ = lib.set_option_str(handle, "sub-auto", "no");
     let _ = lib.set_option_str(handle, "audio-file-auto", "no");
     let _ = lib.set_option_str(handle, "video-sync", "audio");
+    let _ = lib.set_option_str(handle, "gapless-audio", "yes");
+    let _ = lib.set_option_str(handle, "prefetch-playlist", "yes");
     let _ = lib.set_option_str(handle, "tone-mapping", "spline");
     let _ = lib.set_option_str(handle, "hdr-compute-peak", "yes");
 
@@ -1272,6 +1341,8 @@ fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle, String> {
     let _ = lib.set_option_str(handle, "sub-auto", "no");
     let _ = lib.set_option_str(handle, "audio-file-auto", "no");
     let _ = lib.set_option_str(handle, "video-sync", "audio");
+    let _ = lib.set_option_str(handle, "gapless-audio", "yes");
+    let _ = lib.set_option_str(handle, "prefetch-playlist", "yes");
 
     let _ = lib.set_option_str(handle, "vo", "gpu-next");
     let _ = lib.set_option_str(handle, "gpu-api", "d3d11");
@@ -1747,5 +1818,55 @@ mod tests {
         let mut disabled = spec.clone();
         disabled.enabled = false;
         assert!(!is_single_spec_audible_at(&disabled, 20.0));
+    }
+
+    #[test]
+    fn test_build_mpv_timeline_uri_merges_and_encodes_utf8_byte_len() {
+        // Untrimmed single clip (even split in half without deleting) collapses to plain path
+        let p_zh = "/Users/test/本地视频/样片.mp4".to_string();
+        let plain = build_mpv_timeline_uri(&[
+            TimelinePlaySegment {
+                file_path: p_zh.clone(),
+                source_start: 0.0,
+                source_end: 10.0,
+                source_duration: 25.0,
+            },
+            TimelinePlaySegment {
+                file_path: p_zh.clone(),
+                source_start: 10.0,
+                source_end: 25.0,
+                source_duration: 25.0,
+            },
+        ])
+        .unwrap();
+        assert_eq!(plain, p_zh);
+
+        // Two distinct files build exact UTF-8 byte-length EDL URI
+        let p2 = "/tmp/clip2.mp4".to_string();
+        let edl = build_mpv_timeline_uri(&[
+            TimelinePlaySegment {
+                file_path: p_zh.clone(),
+                source_start: 1.5,
+                source_end: 8.0,
+                source_duration: 25.0,
+            },
+            TimelinePlaySegment {
+                file_path: p2.clone(),
+                source_start: 0.0,
+                source_end: 5.0,
+                source_duration: 5.0,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            edl,
+            format!(
+                "edl://%{}%{},1.500000,6.500000;%{}%{},0.000000,5.000000",
+                p_zh.len(),
+                p_zh,
+                p2.len(),
+                p2
+            )
+        );
     }
 }

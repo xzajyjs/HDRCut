@@ -46,10 +46,56 @@ import {
   createVideoClipFromMedia,
   deleteAudioSegment,
   deleteVideoClipRipple,
-  sourceToTimeline,
   splitAllTracksAt,
-  timelineToSource,
 } from './utils/timelineClips';
+
+interface PlayTimelineSegment {
+  file_path: string;
+  source_start: number;
+  source_end: number;
+  source_duration: number;
+}
+
+function buildMergedPlaySegments(
+  clips: TimelineVideoClip[] | undefined,
+  fallbackMedia: MediaInfo | null
+): PlayTimelineSegment[] {
+  const src =
+    clips && clips.length > 0
+      ? clips
+      : fallbackMedia
+      ? [createVideoClipFromMedia(fallbackMedia, 'primary')]
+      : [];
+  const merged: PlayTimelineSegment[] = [];
+  for (const c of src) {
+    if (c.source_end <= c.source_start + 0.02) continue;
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      prev.file_path === c.file_path &&
+      Math.abs(c.source_start - prev.source_end) < 0.05
+    ) {
+      prev.source_end = Math.max(prev.source_end, c.source_end);
+    } else {
+      merged.push({
+        file_path: c.file_path,
+        source_start: Math.max(0, c.source_start),
+        source_end: c.source_end,
+        source_duration: c.source_duration,
+      });
+    }
+  }
+  return merged;
+}
+
+function computePlaySegmentsSig(tabId: string, segs: PlayTimelineSegment[]): string {
+  return `${tabId}|${segs
+    .map(
+      (s) =>
+        `${s.file_path}:${Math.round(s.source_start * 100)}-${Math.round(s.source_end * 100)}`
+    )
+    .join(';')}`;
+}
 import { SUPPORTED_VIDEO_EXTENSIONS, getMediaFormatCapabilities } from './utils/formatCapabilities';
 import {
   applyRelinkDecisions,
@@ -180,7 +226,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '2.5.0';
+const APP_VERSION = '2.5.1';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -353,12 +399,10 @@ export function App() {
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [skimmingEnabled, setSkimmingEnabled] = useState(false);
 
-  // HDRCut 2.5 NLE Timeline Tool (Select [V] vs Razor Blade Split [C]) & Multi-Clip Player State
+  // HDRCut 2.5 NLE Timeline Tool (Select [V] vs Razor Blade Split [C]) & Native libmpv EDL Sync
   const [timelineTool, setTimelineTool] = useState<TimelineTool>('select');
   const [selectedTimelineItem, setSelectedTimelineItem] = useState<TimelineSelection>(null);
-  const loadedMediaPathRef = useRef<string | null>(null);
-  const activeClipIndexRef = useRef<number>(0);
-  const clipSwitchInFlightRef = useRef<boolean>(false);
+  const loadedTimelineSigRef = useRef<string>('');
 
   // Cached real audio waveforms keyed by `${filePath}#${audioIndex}`
   const [audioWaveforms, setAudioWaveforms] = useState<Record<string, number[]>>({});
@@ -565,36 +609,9 @@ export function App() {
       skimRef.current.active = false;
       if (restoreFrame) {
         switchGuardUntilRef.current = performance.now() + 200;
-        const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
-        const curClips =
-          curTab && curTab.videoClips && curTab.videoClips.length > 0
-            ? curTab.videoClips
-            : curTab?.media
-            ? [createVideoClipFromMedia(curTab.media, `vclip_primary_${curTab.id}`)]
-            : [];
-        const mapping = timelineToSource(anchorTime, curClips);
-        if (mapping) {
-          activeClipIndexRef.current = mapping.clipIndex;
-          const curLoaded = loadedMediaPathRef.current || curTab?.media?.file_path || null;
-          if (mapping.clip.file_path === curLoaded) {
-            invoke('player_seek', { seconds: mapping.sourceTime, exact: true }).catch(() => {});
-            if (wasPlaying) {
-              invoke('player_set_pause', { paused: false }).catch(() => {});
-            }
-          } else {
-            loadedMediaPathRef.current = mapping.clip.file_path;
-            invoke('player_load', {
-              filePath: mapping.clip.file_path,
-              hdrFormat: mapping.clip.hdr_format ?? null,
-              startTime: mapping.sourceTime,
-              startPaused: !wasPlaying,
-            }).catch(() => {});
-          }
-        } else {
-          invoke('player_seek', { seconds: anchorTime, exact: true }).catch(() => {});
-          if (wasPlaying) {
-            invoke('player_set_pause', { paused: false }).catch(() => {});
-          }
+        invoke('player_seek', { seconds: anchorTime, exact: true }).catch(() => {});
+        if (wasPlaying) {
+          invoke('player_set_pause', { paused: false }).catch(() => {});
         }
       }
     },
@@ -733,6 +750,7 @@ export function App() {
     switchGuardUntilRef.current = performance.now() + 450;
 
     if (!tab.media) {
+      loadedTimelineSigRef.current = '';
       await invoke('player_stop').catch(() => {});
       return;
     }
@@ -740,8 +758,11 @@ export function App() {
     try {
       await invoke<string>('player_init');
       setIsNativeReady(true);
-      await invoke('player_load', {
-        filePath: tab.media.file_path,
+      const segs = buildMergedPlaySegments(tab.videoClips, tab.media);
+      const sig = computePlaySegmentsSig(tab.id, segs);
+      loadedTimelineSigRef.current = sig;
+      await invoke('player_load_timeline', {
+        segments: segs,
         hdrFormat: tab.media.video?.hdr_format ?? null,
         startTime: tab.playerState.time_pos > 0.05 ? tab.playerState.time_pos : null,
         startPaused: true,
@@ -1783,14 +1804,14 @@ export function App() {
             switchGuardUntilRef.current = performance.now() + 250;
             await invoke<string>('player_init');
             setIsNativeReady(true);
+            const initSegs = buildMergedPlaySegments([createVideoClipFromMedia(info)], info);
+            loadedTimelineSigRef.current = computePlaySegmentsSig(targetTabId, initSegs);
             await invoke('player_load', {
               filePath: info.file_path,
               hdrFormat: info.video?.hdr_format ?? null,
               startTime: null,
               startPaused: true,
             });
-            loadedMediaPathRef.current = info.file_path;
-            activeClipIndexRef.current = 0;
             setSelectedTimelineItem(null);
             setTimelineTool('select');
             await invoke('player_set_subtitle_track', { sid: initialSid }).catch(() => {});
@@ -1993,81 +2014,8 @@ export function App() {
       if (skimRef.current.active) return;
       const curId = activeTabIdRef.current;
       if (!curId) return;
-
-      const curTab = tabsRef.current.find((tb) => tb.id === curId);
-      const curClips =
-        curTab && curTab.videoClips && curTab.videoClips.length > 0
-          ? curTab.videoClips
-          : curTab?.media
-          ? [createVideoClipFromMedia(curTab.media, `vclip_primary_${curTab.id}`)]
-          : [];
-
-      let displayTime = ev.payload.time_pos;
-      let displayDur = ev.payload.duration;
-
-      if (curClips.length > 0) {
-        const { layouts, totalDuration } = computeClipLayouts(curClips);
-        displayDur = totalDuration;
-        let idx = Math.max(0, Math.min(curClips.length - 1, activeClipIndexRef.current));
-        const activeClip = curClips[idx];
-
-        // If playback is running and reaches/passes the active clip's out-point (or EOF):
-        const atClipEnd =
-          !ev.payload.paused &&
-          (ev.payload.eof_reached || ev.payload.time_pos >= activeClip.source_end - 0.045);
-
-        if (atClipEnd && !clipSwitchInFlightRef.current) {
-          if (idx + 1 < curClips.length) {
-            const nextClip = curClips[idx + 1];
-            const isSameFile = nextClip.file_path === activeClip.file_path;
-            const isContiguous =
-              isSameFile && Math.abs(nextClip.source_start - activeClip.source_end) < 0.06;
-
-            if (isContiguous) {
-              // Seamless 0ms glide across an un-deleted razor split!
-              activeClipIndexRef.current = idx + 1;
-              idx = idx + 1;
-            } else if (isSameFile) {
-              // Instant hardware jump across a deleted segment!
-              activeClipIndexRef.current = idx + 1;
-              idx = idx + 1;
-              switchGuardUntilRef.current = performance.now() + 180;
-              invoke('player_seek', { seconds: nextClip.source_start, exact: true }).catch(() => {});
-              displayTime = layouts[idx].tlStart;
-            } else {
-              // Transition smoothly into an appended external video file!
-              clipSwitchInFlightRef.current = true;
-              activeClipIndexRef.current = idx + 1;
-              loadedMediaPathRef.current = nextClip.file_path;
-              switchGuardUntilRef.current = performance.now() + 300;
-              invoke('player_load', {
-                filePath: nextClip.file_path,
-                hdrFormat: nextClip.hdr_format ?? null,
-                startTime: nextClip.source_start,
-                startPaused: false,
-              })
-                .catch(() => {})
-                .finally(() => {
-                  clipSwitchInFlightRef.current = false;
-                });
-              displayTime = layouts[idx + 1].tlStart;
-            }
-          } else {
-            // Reached end of the trimmed last clip -> pause cleanly at timeline end
-            switchGuardUntilRef.current = performance.now() + 180;
-            invoke('player_set_pause', { paused: true }).catch(() => {});
-            invoke('player_seek', {
-              seconds: Math.max(activeClip.source_start, activeClip.source_end - 0.02),
-              exact: true,
-            }).catch(() => {});
-            displayTime = totalDuration;
-          }
-        } else {
-          displayTime = sourceToTimeline(idx, ev.payload.time_pos, curClips);
-        }
-      }
-
       // Preserve React's authoritative aid/sid so 33ms time-pos ticks never clobber live track switches!
+      // With native libmpv EDL, ev.payload.time_pos & duration already represent unified gapless timeline time.
       setTabs((prev) =>
         prev.map((t) =>
           t.id === curId && t.media
@@ -2075,8 +2023,6 @@ export function App() {
                 ...t,
                 playerState: {
                   ...ev.payload,
-                  time_pos: displayTime,
-                  duration: displayDur > 0 ? displayDur : ev.payload.duration,
                   aid: t.playerState.aid,
                   sid: t.playerState.sid,
                 },
@@ -2272,9 +2218,55 @@ export function App() {
     setMosaicOverlay(null);
     setSelectedMosaicId(null);
     setSelectedTimelineItem(null);
-    loadedMediaPathRef.current = media?.file_path ?? null;
-    activeClipIndexRef.current = 0;
   }, [activeTab.id, media?.file_path]);
+
+  // Declarative native libmpv EDL sync: whenever video clips are appended, deleted, or edge-trimmed
+  // (ignoring un-deleted razor splits!), reload libmpv's gapless C-level EDL timeline seamlessly.
+  const mergedPlaySegments = useMemo(
+    () => buildMergedPlaySegments(activeTab.videoClips, media),
+    [activeTab.videoClips, media]
+  );
+  const playbackTimelineSig = useMemo(
+    () => (media ? computePlaySegmentsSig(activeTab.id, mergedPlaySegments) : ''),
+    [activeTab.id, media, mergedPlaySegments]
+  );
+
+  useEffect(() => {
+    if (!isNativeReady || !media || mergedPlaySegments.length === 0 || !playbackTimelineSig) return;
+    if (playbackTimelineSig === loadedTimelineSigRef.current) return;
+
+    // Debounce slightly (140ms) so live 60fps edge-trim drags never trigger mid-drag reloads!
+    const timer = window.setTimeout(() => {
+      if (playbackTimelineSig === loadedTimelineSigRef.current) return;
+      loadedTimelineSigRef.current = playbackTimelineSig;
+      const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+      if (!curTab || curTab.id !== activeTab.id || !curTab.media) return;
+      const totalDur = mergedPlaySegments.reduce(
+        (acc, s) => acc + Math.max(0, s.source_end - s.source_start),
+        0
+      );
+      const targetTime = Math.max(
+        0,
+        Math.min(Math.max(0, totalDur - 0.02), curTab.playerState.time_pos || 0)
+      );
+      const startPaused = curTab.playerState.paused !== false;
+      switchGuardUntilRef.current = performance.now() + 360;
+      invoke('player_load_timeline', {
+        segments: mergedPlaySegments,
+        hdrFormat: curTab.media.video?.hdr_format ?? null,
+        startTime: targetTime > 0.05 ? targetTime : null,
+        startPaused,
+      })
+        .then(() => {
+          if (curTab.playerState.sid > 0) {
+            invoke('player_set_subtitle_track', { sid: curTab.playerState.sid }).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }, 140);
+
+    return () => window.clearTimeout(timer);
+  }, [isNativeReady, media, activeTab.id, mergedPlaySegments, playbackTimelineSig]);
 
   // Sync active tab's dynamic mosaic tracks to native libmpv GPU OSD preview
   useEffect(() => {
@@ -2904,45 +2896,6 @@ export function App() {
     invoke('player_toggle_pause').catch(() => {});
   }, [media, clearSkimTimer, updateActiveTab]);
 
-  const seekMpvToTimeline = useCallback(
-    (tlSec: number, exact: boolean, keepPlaying?: boolean) => {
-      const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
-      const curClips =
-        curTab && curTab.videoClips && curTab.videoClips.length > 0
-          ? curTab.videoClips
-          : curTab?.media
-          ? [createVideoClipFromMedia(curTab.media, `vclip_primary_${curTab.id}`)]
-          : [];
-      const mapping = timelineToSource(tlSec, curClips);
-      if (!mapping) {
-        invoke('player_seek', { seconds: tlSec, exact }).catch(() => {});
-        return;
-      }
-
-      activeClipIndexRef.current = mapping.clipIndex;
-      const curLoaded = loadedMediaPathRef.current || curTab?.media?.file_path || null;
-      if (mapping.clip.file_path === curLoaded) {
-        invoke('player_seek', { seconds: mapping.sourceTime, exact }).catch(() => {});
-      } else if (!clipSwitchInFlightRef.current) {
-        clipSwitchInFlightRef.current = true;
-        loadedMediaPathRef.current = mapping.clip.file_path;
-        switchGuardUntilRef.current = performance.now() + 280;
-        const startPaused = keepPlaying !== undefined ? !keepPlaying : (curTab?.playerState.paused ?? true);
-        invoke('player_load', {
-          filePath: mapping.clip.file_path,
-          hdrFormat: mapping.clip.hdr_format ?? null,
-          startTime: mapping.sourceTime,
-          startPaused,
-        })
-          .catch(() => {})
-          .finally(() => {
-            clipSwitchInFlightRef.current = false;
-          });
-      }
-    },
-    []
-  );
-
   const handleSeek = useCallback(
     (seconds: number, exact: boolean) => {
       if (!media) return;
@@ -2951,9 +2904,9 @@ export function App() {
         ...prev,
         playerState: { ...prev.playerState, time_pos: clamped },
       }));
-      seekMpvToTimeline(clamped, exact);
+      invoke('player_seek', { seconds: clamped, exact }).catch(() => {});
     },
-    [media, duration, updateActiveTab, seekMpvToTimeline]
+    [media, duration, updateActiveTab]
   );
 
   const handleSkimMove = useCallback(
@@ -2974,7 +2927,7 @@ export function App() {
       const now = performance.now();
       if (now - skimRef.current.lastSeekAt >= 40) {
         skimRef.current.lastSeekAt = now;
-        seekMpvToTimeline(clamped, false, false);
+        invoke('player_seek', { seconds: clamped, exact: false }).catch(() => {});
       }
 
       // Refine to exact frame shortly after cursor slows or stops
@@ -2982,11 +2935,14 @@ export function App() {
       skimRef.current.exactTimer = window.setTimeout(() => {
         skimRef.current.exactTimer = null;
         if (skimRef.current.active) {
-          seekMpvToTimeline(skimRef.current.currentSkimTime, true, false);
+          invoke('player_seek', {
+            seconds: skimRef.current.currentSkimTime,
+            exact: true,
+          }).catch(() => {});
         }
       }, 95);
     },
-    [skimmingEnabled, media, showDetails, duration, clearSkimTimer, seekMpvToTimeline]
+    [skimmingEnabled, media, showDetails, duration, clearSkimTimer]
   );
 
   const handleSkimCommit = useCallback(
@@ -3003,9 +2959,9 @@ export function App() {
           paused: wasPlaying ? true : prev.playerState.paused,
         },
       }));
-      seekMpvToTimeline(clamped, true, false);
+      invoke('player_seek', { seconds: clamped, exact: true }).catch(() => {});
     },
-    [clearSkimTimer, duration, updateActiveTab, seekMpvToTimeline]
+    [clearSkimTimer, duration, updateActiveTab]
   );
 
   // HDRCut 2.5 NLE Operations: Add Video Clip, Trim Clip Edge, Razor Split All Tracks, Delete Selected Segment
@@ -3128,18 +3084,20 @@ export function App() {
       );
       if (!res.deleted) return;
       recordHistory();
+      const { totalDuration: nextDur } = computeClipLayouts(res.videoClips);
+      const nextTime = Math.max(0, Math.min(nextDur, res.removedStart));
       updateActiveTab((prev) => ({
         ...prev,
         videoClips: res.videoClips,
         audioTracks: res.audioTracks,
         mosaicTracks: res.mosaicTracks,
+        playerState: {
+          ...prev.playerState,
+          time_pos: nextTime,
+          duration: nextDur,
+        },
       }));
       setSelectedTimelineItem(null);
-      const { totalDuration: nextDur } = computeClipLayouts(res.videoClips);
-      const nextTime = Math.max(0, Math.min(nextDur, res.removedStart));
-      window.setTimeout(() => {
-        seekMpvToTimeline(nextTime, true, false);
-      }, 0);
       return;
     }
 
@@ -3170,7 +3128,7 @@ export function App() {
       }
       setSelectedTimelineItem(null);
     }
-  }, [selectedTimelineItem, selectedMosaicId, recordHistory, updateActiveTab, seekMpvToTimeline]);
+  }, [selectedTimelineItem, selectedMosaicId, recordHistory, updateActiveTab]);
 
   const handleSeekRelative = useCallback(
     (delta: number) => {
@@ -3316,13 +3274,17 @@ export function App() {
       offset_sec: activeTrack.offset_sec || 0,
       trim_start: activeTrack.trim_start || 0,
       trim_end: activeTrack.trim_end ?? null,
-      source_duration: activeTrack.source_duration || media.duration || 0,
+      source_duration:
+        activeTrack.source_kind === 'internal'
+          ? Math.max(activeTrack.source_duration || 0, duration)
+          : activeTrack.source_duration || media.duration || 0,
       cut_ranges: (activeTrack.cut_ranges || []).map((c) => ({ start: c.start, end: c.end })),
       mix_sources: [],
       mix_normalize: false,
     });
   }, [
     media,
+    duration,
     activeTab.activePreviewMixId,
     activeTab.mixedTracks,
     activeTab.audioTracks,
