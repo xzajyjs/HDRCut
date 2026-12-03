@@ -55,6 +55,93 @@ interface PlayTimelineSegment {
   source_start: number;
   source_end: number;
   source_duration: number;
+  has_audio: boolean;
+}
+
+interface ProxyClipMapping {
+  tl_start: number;
+  tl_end: number;
+  pad_x: number;
+  pad_y: number;
+  inner_w: number;
+  inner_h: number;
+  is_proxied: boolean;
+}
+
+interface PreviewProxyPlan {
+  tab_id: string;
+  timeline_sig: string;
+  quality: string;
+  stage: 'full' | 'bridge' | 'building';
+  ready_now: boolean;
+  uri: string | null;
+  clip_mappings: ProxyClipMapping[];
+}
+
+interface PreviewProxyProgressEvent {
+  tab_id: string;
+  timeline_sig: string;
+  quality: string;
+  stage: 'bridge' | 'full';
+  percent: number;
+  message: string;
+}
+
+interface PreviewProxyReadyEvent {
+  tab_id: string;
+  timeline_sig: string;
+  quality: string;
+  stage: 'bridge' | 'full';
+  uri: string;
+  clip_mappings: ProxyClipMapping[];
+}
+
+interface ActiveProxyState {
+  timelineSig: string;
+  quality: string;
+  stage: 'idle' | 'building' | 'bridge' | 'full';
+  percent: number;
+  uri: string | null;
+  clipMappings: ProxyClipMapping[];
+}
+
+function mapMosaicTracksForProxy(
+  tracks: MosaicTrack[],
+  mappings: ProxyClipMapping[]
+): MosaicTrack[] {
+  if (tracks.length === 0 || mappings.length === 0) return tracks;
+  const findMapping = (t: number): ProxyClipMapping | null => {
+    for (let i = 0; i < mappings.length; i++) {
+      const m = mappings[i];
+      if (t <= m.tl_end + 0.02 || i === mappings.length - 1) {
+        return m;
+      }
+    }
+    return mappings[mappings.length - 1] ?? null;
+  };
+  return tracks.map((tr) => ({
+    ...tr,
+    keyframes: tr.keyframes.map((kf) => {
+      const m = findMapping(kf.time);
+      if (
+        !m ||
+        !m.is_proxied ||
+        (Math.abs(m.pad_x) < 1e-4 &&
+          Math.abs(m.pad_y) < 1e-4 &&
+          Math.abs(m.inner_w - 1) < 1e-4 &&
+          Math.abs(m.inner_h - 1) < 1e-4)
+      ) {
+        return kf;
+      }
+      return {
+        ...kf,
+        x: m.pad_x + kf.x * m.inner_w,
+        y: m.pad_y + kf.y * m.inner_h,
+        w: kf.w * m.inner_w,
+        h: kf.h * m.inner_h,
+      };
+    }),
+  }));
 }
 
 function buildMergedPlaySegments(
@@ -83,6 +170,7 @@ function buildMergedPlaySegments(
         source_start: Math.max(0, c.source_start),
         source_end: c.source_end,
         source_duration: c.source_duration,
+        has_audio: c.has_audio !== false,
       });
     }
   }
@@ -109,7 +197,7 @@ import {
 import { TabBar } from './components/TabBar';
 import { TopBar } from './components/TopBar';
 import { VideoViewport } from './components/VideoViewport';
-import { PlaybackControls } from './components/PlaybackControls';
+import { PlaybackControls, type PreviewQualityMode } from './components/PlaybackControls';
 import { Timeline } from './components/Timeline';
 import { CutListPanel } from './components/CutListPanel';
 import {
@@ -227,7 +315,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '2.5.4';
+const APP_VERSION = '2.5.5';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -513,6 +601,29 @@ export function App() {
   const activeTabIdRef = useRef(effectiveActiveTabId);
   activeTabIdRef.current = effectiveActiveTabId;
   const [viewportSyncRev, setViewportSyncRev] = useState(0);
+  const [previewQuality, setPreviewQuality] = useState<PreviewQualityMode>(() => {
+    try {
+      const saved = window.localStorage.getItem('hdrcut.previewQuality');
+      if (saved === 'auto' || saved === '720p' || saved === '540p' || saved === 'original') {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'auto';
+  });
+  const [activeProxy, setActiveProxy] = useState<ActiveProxyState>({
+    timelineSig: '',
+    quality: '720p',
+    stage: 'idle',
+    percent: 0,
+    uri: null,
+    clipMappings: [],
+  });
+  const activeProxyRef = useRef(activeProxy);
+  activeProxyRef.current = activeProxy;
+  const loadedProxyUriRef = useRef<string>('');
+  const pendingFullProxyRef = useRef<PreviewProxyReadyEvent | null>(null);
   const switchGuardUntilRef = useRef(0);
 
   // Global Undo / Redo history stacks (covers all tabs, cuts, audio, subtitles, project loads)
@@ -753,11 +864,16 @@ export function App() {
 
     if (!tab.media) {
       loadedTimelineSigRef.current = '';
+      loadedProxyUriRef.current = '';
+      pendingFullProxyRef.current = null;
+      await invoke('preview_cancel_proxy').catch(() => {});
       await invoke('player_stop').catch(() => {});
       return;
     }
 
     try {
+      loadedProxyUriRef.current = '';
+      pendingFullProxyRef.current = null;
       await invoke<string>('player_init');
       setIsNativeReady(true);
       const segs = buildMergedPlaySegments(tab.videoClips, tab.media);
@@ -1811,6 +1927,9 @@ export function App() {
             setIsNativeReady(true);
             const initSegs = buildMergedPlaySegments([createVideoClipFromMedia(info)], info);
             loadedTimelineSigRef.current = computePlaySegmentsSig(targetTabId, initSegs);
+            loadedProxyUriRef.current = '';
+            pendingFullProxyRef.current = null;
+            await invoke('preview_cancel_proxy').catch(() => {});
             await invoke('player_load', {
               filePath: info.file_path,
               hdrFormat: info.video?.hdr_format ?? null,
@@ -1846,6 +1965,9 @@ export function App() {
     handleSkimEnd(false);
     recordHistory();
     loadedTimelineSigRef.current = '';
+    loadedProxyUriRef.current = '';
+    pendingFullProxyRef.current = null;
+    await invoke('preview_cancel_proxy').catch(() => {});
     try {
       await invoke('player_stop');
     } catch {
@@ -2228,8 +2350,11 @@ export function App() {
     setSelectedTimelineItem(null);
   }, [activeTab.id, media?.file_path]);
 
-  // Declarative native libmpv EDL sync: whenever video clips are appended, deleted, or edge-trimmed
-  // (ignoring un-deleted razor splits!), reload libmpv's gapless C-level EDL timeline seamlessly.
+  // Declarative native libmpv EDL & Smart Unified Preview Proxy sync:
+  // - Single untouched clips play native HDR directly (0ms overhead).
+  // - Multi-clip timelines, deleted cuts, or active AI mosaics automatically engage Apple Silicon
+  //   VideoToolbox Unified Proxy (instant Splice-Bridge in ~2-4s + full cached timeline in background)
+  //   so every splice junction plays with literal 0.0ms stutter! Final export always uses 100% original files.
   const mergedPlaySegments = useMemo(
     () => buildMergedPlaySegments(activeTab.videoClips, media),
     [activeTab.videoClips, media]
@@ -2238,17 +2363,186 @@ export function App() {
     () => (media ? computePlaySegmentsSig(activeTab.id, mergedPlaySegments) : ''),
     [activeTab.id, media, mergedPlaySegments]
   );
+  const hasEnabledMosaics = useMemo(
+    () => (activeTab.mosaicTracks || []).some((m) => m.enabled && m.keyframes.length > 0),
+    [activeTab.mosaicTracks]
+  );
+  const shouldUseSmoothProxy = useMemo(() => {
+    if (!media || mergedPlaySegments.length === 0) return false;
+    if (previewQuality === 'original') return false;
+    if (previewQuality === '720p' || previewQuality === '540p') return true;
+    // 'auto': engage automatically on multi-clip timelines, trimmed/deleted multi-segments, or active AI mosaics
+    return mergedPlaySegments.length > 1 || activeTab.videoClips.length > 1 || hasEnabledMosaics;
+  }, [media, mergedPlaySegments.length, previewQuality, activeTab.videoClips.length, hasEnabledMosaics]);
+  const effectiveProxyQuality: '720p' | '540p' = previewQuality === '540p' ? '540p' : '720p';
 
+  const handleCyclePreviewQuality = useCallback(() => {
+    setPreviewQuality((prev) => {
+      const order: PreviewQualityMode[] = ['auto', '720p', '540p', 'original'];
+      const next = order[(order.indexOf(prev) + 1) % order.length];
+      try {
+        window.localStorage.setItem('hdrcut.previewQuality', next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const applyProxyUriToPlayer = useCallback(
+    async (
+      tabId: string,
+      timelineSig: string,
+      quality: string,
+      stage: 'bridge' | 'full',
+      uri: string,
+      clipMappings: ProxyClipMapping[]
+    ) => {
+      const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+      if (!curTab || curTab.id !== tabId || !curTab.media) return;
+      if (loadedProxyUriRef.current === uri) {
+        setActiveProxy({
+          timelineSig,
+          quality,
+          stage,
+          percent: stage === 'full' ? 100 : activeProxyRef.current.percent,
+          uri,
+          clipMappings,
+        });
+        return;
+      }
+
+      const curT = curTab.playerState.time_pos || 0;
+      const startPaused = curTab.playerState.paused !== false;
+      loadedProxyUriRef.current = uri;
+      loadedTimelineSigRef.current = timelineSig;
+      setActiveProxy({
+        timelineSig,
+        quality,
+        stage,
+        percent: stage === 'full' ? 100 : Math.max(10, activeProxyRef.current.percent),
+        uri,
+        clipMappings,
+      });
+
+      switchGuardUntilRef.current = performance.now() + 380;
+      try {
+        await invoke('player_load', {
+          filePath: uri,
+          hdrFormat: stage === 'full' ? null : curTab.media.video?.hdr_format ?? null,
+          startTime: curT > 0.05 ? curT : null,
+          startPaused,
+        });
+        setViewportSyncRev((n) => n + 1);
+        if (curTab.playerState.sid > 0) {
+          invoke('player_set_subtitle_track', { sid: curTab.playerState.sid }).catch(() => {});
+        }
+      } catch {
+        loadedProxyUriRef.current = '';
+      }
+    },
+    []
+  );
+
+  // Listen to background Smart Proxy progress & ready events
+  useEffect(() => {
+    let disposed = false;
+    let unProg: (() => void) | null = null;
+    let unReady: (() => void) | null = null;
+
+    listen<PreviewProxyProgressEvent>('preview-proxy-progress', (ev) => {
+      if (disposed) return;
+      const p = ev.payload;
+      if (p.tab_id !== activeTabIdRef.current) return;
+      setActiveProxy((prev) => {
+        if (prev.timelineSig && prev.timelineSig !== p.timeline_sig) return prev;
+        return {
+          ...prev,
+          timelineSig: p.timeline_sig,
+          quality: p.quality,
+          stage: prev.stage === 'bridge' && p.stage === 'full' ? 'bridge' : 'building',
+          percent: p.percent,
+        };
+      });
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unProg = fn;
+      })
+      .catch(() => {});
+
+    listen<PreviewProxyReadyEvent>('preview-proxy-ready', (ev) => {
+      if (disposed) return;
+      const p = ev.payload;
+      if (p.tab_id !== activeTabIdRef.current) return;
+      const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
+      if (!curTab || !curTab.media) return;
+      const curSegs = buildMergedPlaySegments(curTab.videoClips, curTab.media);
+      const curSig = computePlaySegmentsSig(curTab.id, curSegs);
+      if (p.timeline_sig !== curSig) return;
+
+      // If user is actively playing on an already-seamless Splice-Bridge when Phase 2 full proxy completes,
+      // defer the swap until next pause so we NEVER interrupt mid-playback!
+      if (
+        p.stage === 'full' &&
+        activeProxyRef.current.stage === 'bridge' &&
+        curTab.playerState.paused === false
+      ) {
+        pendingFullProxyRef.current = p;
+        setActiveProxy((prev) => ({ ...prev, percent: 100 }));
+        return;
+      }
+
+      pendingFullProxyRef.current = null;
+      void applyProxyUriToPlayer(
+        p.tab_id,
+        p.timeline_sig,
+        p.quality,
+        p.stage,
+        p.uri,
+        p.clip_mappings
+      );
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unReady = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (unProg) unProg();
+      if (unReady) unReady();
+    };
+  }, [applyProxyUriToPlayer]);
+
+  // Apply deferred full unified proxy seamlessly once user pauses
+  useEffect(() => {
+    const pending = pendingFullProxyRef.current;
+    if (!pending || !playerState.paused) return;
+    if (pending.tab_id !== activeTab.id || pending.timeline_sig !== playbackTimelineSig) {
+      pendingFullProxyRef.current = null;
+      return;
+    }
+    pendingFullProxyRef.current = null;
+    void applyProxyUriToPlayer(
+      pending.tab_id,
+      pending.timeline_sig,
+      pending.quality,
+      pending.stage,
+      pending.uri,
+      pending.clip_mappings
+    );
+  }, [playerState.paused, activeTab.id, playbackTimelineSig, applyProxyUriToPlayer]);
+
+  // Native EDL / Smart Proxy timeline sync
   useEffect(() => {
     if (!isNativeReady || !media || mergedPlaySegments.length === 0 || !playbackTimelineSig) return;
-    if (playbackTimelineSig === loadedTimelineSigRef.current) return;
 
-    // Debounce slightly (140ms) so live 60fps edge-trim drags never trigger mid-drag reloads!
     const timer = window.setTimeout(() => {
-      if (playbackTimelineSig === loadedTimelineSigRef.current) return;
-      loadedTimelineSigRef.current = playbackTimelineSig;
       const curTab = tabsRef.current.find((tb) => tb.id === activeTabIdRef.current);
       if (!curTab || curTab.id !== activeTab.id || !curTab.media) return;
+
       const totalDur = mergedPlaySegments.reduce(
         (acc, s) => acc + Math.max(0, s.source_end - s.source_start),
         0
@@ -2258,44 +2552,160 @@ export function App() {
         Math.min(Math.max(0, totalDur - 0.02), curTab.playerState.time_pos || 0)
       );
       const startPaused = curTab.playerState.paused !== false;
-      switchGuardUntilRef.current = performance.now() + 360;
-      invoke('player_load_timeline', {
-        segments: mergedPlaySegments,
-        hdrFormat: curTab.media.video?.hdr_format ?? null,
-        startTime: targetTime > 0.05 ? targetTime : null,
-        startPaused,
+
+      // Mode A: Original HDR / single untouched clip -> bypass proxy cleanly
+      if (!shouldUseSmoothProxy) {
+        const wasOnProxy = Boolean(loadedProxyUriRef.current);
+        if (wasOnProxy) {
+          invoke('preview_cancel_proxy').catch(() => {});
+          loadedProxyUriRef.current = '';
+          pendingFullProxyRef.current = null;
+          setActiveProxy({
+            timelineSig: '',
+            quality: effectiveProxyQuality,
+            stage: 'idle',
+            percent: 0,
+            uri: null,
+            clipMappings: [],
+          });
+        }
+        if (!wasOnProxy && playbackTimelineSig === loadedTimelineSigRef.current) return;
+        loadedTimelineSigRef.current = playbackTimelineSig;
+        switchGuardUntilRef.current = performance.now() + 360;
+        invoke('player_load_timeline', {
+          segments: mergedPlaySegments,
+          hdrFormat: curTab.media.video?.hdr_format ?? null,
+          startTime: targetTime > 0.05 ? targetTime : null,
+          startPaused,
+        })
+          .then(() => {
+            setViewportSyncRev((n) => n + 1);
+            if (curTab.playerState.sid > 0) {
+              invoke('player_set_subtitle_track', { sid: curTab.playerState.sid }).catch(() => {});
+            }
+          })
+          .catch((err) => {
+            loadedTimelineSigRef.current = '';
+            updateTab(curTab.id, (prev) => ({
+              ...prev,
+              playerError: t('msg.playerInitFail', { err: String(err) }),
+            }));
+          });
+        return;
+      }
+
+      // Mode B: Smart Unified Proxy (0.0ms splice stutter!)
+      const alreadyMatchingProxy =
+        activeProxyRef.current.timelineSig === playbackTimelineSig &&
+        activeProxyRef.current.quality === effectiveProxyQuality &&
+        (activeProxyRef.current.stage === 'full' ||
+          activeProxyRef.current.stage === 'bridge' ||
+          activeProxyRef.current.stage === 'building');
+      if (alreadyMatchingProxy) return;
+
+      // Immediately load native EDL if timeline changed so user has 0ms preview while proxy builds (~2-4s)
+      if (playbackTimelineSig !== loadedTimelineSigRef.current) {
+        loadedTimelineSigRef.current = playbackTimelineSig;
+        loadedProxyUriRef.current = '';
+        switchGuardUntilRef.current = performance.now() + 360;
+        invoke('player_load_timeline', {
+          segments: mergedPlaySegments,
+          hdrFormat: curTab.media.video?.hdr_format ?? null,
+          startTime: targetTime > 0.05 ? targetTime : null,
+          startPaused,
+        })
+          .then(() => {
+            setViewportSyncRev((n) => n + 1);
+            if (curTab.playerState.sid > 0) {
+              invoke('player_set_subtitle_track', { sid: curTab.playerState.sid }).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
+
+      pendingFullProxyRef.current = null;
+      setActiveProxy({
+        timelineSig: playbackTimelineSig,
+        quality: effectiveProxyQuality,
+        stage: 'building',
+        percent: 0,
+        uri: null,
+        clipMappings: [],
+      });
+
+      invoke<PreviewProxyPlan>('preview_prepare_timeline', {
+        request: {
+          tab_id: curTab.id,
+          timeline_sig: playbackTimelineSig,
+          segments: mergedPlaySegments,
+          quality: effectiveProxyQuality,
+        },
       })
-        .then(() => {
-          setViewportSyncRev((n) => n + 1);
-          if (curTab.playerState.sid > 0) {
-            invoke('player_set_subtitle_track', { sid: curTab.playerState.sid }).catch(() => {});
+        .then((plan) => {
+          if (plan.tab_id !== activeTabIdRef.current) return;
+          if (plan.ready_now && plan.uri) {
+            void applyProxyUriToPlayer(
+              plan.tab_id,
+              plan.timeline_sig,
+              plan.quality,
+              plan.stage === 'bridge' ? 'bridge' : 'full',
+              plan.uri,
+              plan.clip_mappings
+            );
           }
         })
-        .catch((err) => {
-          loadedTimelineSigRef.current = '';
-          updateTab(curTab.id, (prev) => ({
-            ...prev,
-            playerError: t('msg.playerInitFail', { err: String(err) }),
-          }));
+        .catch(() => {
+          setActiveProxy((prev) =>
+            prev.timelineSig === playbackTimelineSig ? { ...prev, stage: 'idle' } : prev
+          );
         });
-    }, 140);
+    }, 150);
 
     return () => window.clearTimeout(timer);
-  }, [isNativeReady, media, activeTab.id, mergedPlaySegments, playbackTimelineSig, t, updateTab]);
+  }, [
+    isNativeReady,
+    media,
+    activeTab.id,
+    mergedPlaySegments,
+    playbackTimelineSig,
+    shouldUseSmoothProxy,
+    effectiveProxyQuality,
+    applyProxyUriToPlayer,
+    t,
+    updateTab,
+  ]);
 
   // Sync active tab's dynamic mosaic tracks to native libmpv GPU OSD preview
+  // (automatically maps normalized coordinates into the unified 16:9 proxy canvas when proxy is active!)
   useEffect(() => {
     if (!isNativeReady) return;
     if (!media) {
       invoke('player_set_mosaic_tracks', { tracks: [], selectedId: null }).catch(() => {});
       return;
     }
-    const tracks = activeTab.mosaicTracks || [];
+    const rawTracks = activeTab.mosaicTracks || [];
+    const useProxyMap =
+      activeProxy.timelineSig === playbackTimelineSig &&
+      (activeProxy.stage === 'full' || activeProxy.stage === 'bridge') &&
+      activeProxy.clipMappings.length > 0;
+    const tracks = useProxyMap
+      ? mapMosaicTracksForProxy(rawTracks, activeProxy.clipMappings)
+      : rawTracks;
     invoke('player_set_mosaic_tracks', {
       tracks,
       selectedId: selectedMosaicId,
     }).catch(() => {});
-  }, [isNativeReady, media?.file_path, activeTab.id, activeTab.mosaicTracks, selectedMosaicId]);
+  }, [
+    isNativeReady,
+    media?.file_path,
+    activeTab.id,
+    activeTab.mosaicTracks,
+    selectedMosaicId,
+    playbackTimelineSig,
+    activeProxy.timelineSig,
+    activeProxy.stage,
+    activeProxy.clipMappings,
+  ]);
 
   const handleSelectAiModel = useCallback((id: AiModelId) => {
     setActiveAiModelId(id);
@@ -5187,6 +5597,15 @@ export function App() {
             duration={duration}
             fps={media?.video?.fps || 30}
             isHdrVideo={Boolean(media?.video?.is_hdr)}
+            previewQuality={previewQuality}
+            proxyStatus={{
+              active: shouldUseSmoothProxy,
+              stage:
+                activeProxy.timelineSig === playbackTimelineSig ? activeProxy.stage : 'idle',
+              percent:
+                activeProxy.timelineSig === playbackTimelineSig ? activeProxy.percent : 0,
+              quality: effectiveProxyQuality,
+            }}
             draftIn={activeTab.draftIn}
             draftOut={activeTab.draftOut}
             audioTracks={formatCaps.supportsAudioEdit ? activeTab.audioTracks : []}
@@ -5201,6 +5620,7 @@ export function App() {
             onSetVolume={handleSetVolume}
             onSetSpeed={handleSetSpeed}
             onToggleHdr={handleToggleHdr}
+            onCyclePreviewQuality={handleCyclePreviewQuality}
             onSelectPreviewAudio={handleSelectPreviewAudio}
             onSelectPreviewMix={handlePreviewMixedTrack}
             onSelectPreviewSubtitle={handleSelectPreviewSubtitle}

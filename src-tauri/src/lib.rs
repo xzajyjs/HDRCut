@@ -13,6 +13,7 @@ mod mpv_mac_gl;
 mod mpv_player;
 #[cfg(not(target_os = "macos"))]
 mod mpv_view;
+mod preview_proxy;
 mod project;
 mod sam2_tracker;
 mod text_search;
@@ -34,6 +35,7 @@ use mosaic::{
     TrackRequest, TrackResult,
 };
 use mpv_player::{AudioPlaybackSpec, MpvPlayer, PreviewMixSource};
+use preview_proxy::{PreviewProxyManager, PreviewProxyPlan, PreviewProxyRequest};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
@@ -47,6 +49,7 @@ pub struct AppState {
     pub updater: Arc<UpdaterState>,
     pub ai_models: Arc<AiModelDownloader>,
     pub ai_tracker: Arc<AiTrackerState>,
+    pub preview_proxy: Arc<PreviewProxyManager>,
 }
 
 #[tauri::command]
@@ -143,6 +146,21 @@ async fn player_load_timeline(
     })
     .await
     .map_err(|e| format!("加载多段无缝时间轴异常: {e}"))?
+}
+
+#[tauri::command]
+async fn preview_prepare_timeline(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: PreviewProxyRequest,
+) -> Result<PreviewProxyPlan, String> {
+    state.preview_proxy.prepare_timeline(app, request).await
+}
+
+#[tauri::command]
+async fn preview_cancel_proxy(state: State<'_, AppState>) -> Result<(), String> {
+    state.preview_proxy.cancel_all();
+    Ok(())
 }
 
 #[tauri::command]
@@ -589,10 +607,13 @@ pub fn run() {
         updater: Arc::new(UpdaterState::new()),
         ai_models: Arc::new(AiModelDownloader::new()),
         ai_tracker: Arc::new(AiTrackerState::new()),
+        preview_proxy: Arc::new(PreviewProxyManager::new()),
     };
 
     let player_for_close = app_state.player.clone();
     let player_for_exit = app_state.player.clone();
+    let proxy_for_close = app_state.preview_proxy.clone();
+    let proxy_for_exit = app_state.preview_proxy.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -609,6 +630,8 @@ pub fn run() {
             player_set_bounds,
             player_load,
             player_load_timeline,
+            preview_prepare_timeline,
+            preview_cancel_proxy,
             player_stop,
             player_toggle_pause,
             player_set_pause,
@@ -807,6 +830,7 @@ pub fn run() {
         })
         .on_window_event(move |_window, event| match event {
             tauri::WindowEvent::Destroyed => {
+                proxy_for_close.cancel_all();
                 player_for_close.shutdown();
             }
             _ => {}
@@ -815,6 +839,7 @@ pub fn run() {
         .expect("error while building HDRCut")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
+                proxy_for_exit.cancel_all();
                 player_for_exit.shutdown();
             }
         });

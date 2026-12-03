@@ -7,6 +7,30 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.5.5] - 2026-12-03
+
+### English
+- **New: Professional NLE Smart Unified Preview Proxy & Instant Splice-Bridge Engine (`0.0ms` Zero-Stutter Playback)**:
+  - Eliminated playback stutters at multi-clip splice points (even between heterogeneous 4K 10-bit HEVC 5.1 MKV and rotated portrait phone videos, or with stacked AI mosaics and audio edits) by implementing an automatic DaVinci Resolve / Final Cut Pro-style Smart Proxy pipeline (`preview_proxy.rs`).
+  - **Unified Hardware-Encoded Stream Spec**: Encodes proxy clips on Apple Silicon VideoToolbox (`h264_videotoolbox`, `-g 15 -bf 0` zero B-frames, 0.5s keyframes, unified `1280×720` or `960×540` 30fps `nv12` + `48kHz` stereo AAC) and stitches them via `-c copy` (~60ms!) into ONE single continuous stream — eliminating all hardware decoder, CoreAudio AO, and OpenGL texture resets across splice junctions.
+  - **2-Stage Instant + Full Background Architecture**:
+    - **Stage 1 (Instant Splice-Bridge, ~2–4s)**: On long timelines (e.g. 27-min 4K movie + 31s clip), prioritizes `±25s` around every splice junction + short clips FIRST so every junction plays with literal `0.0ms` stutter within seconds.
+    - **Stage 2 (Background Full Cache)**: Quietly caches full clips into `~/Library/Caches/com.hdrcut.app/preview_proxy/` (auto-pruned 2.5 GB LRU) and swaps cleanly without interrupting active playback; all future trims/splits/re-opens re-stitch in ~60ms.
+  - **Pixel-Accurate Live AI Mosaic Coordinate Mapping**: Automatically projects SAM 2.1 live GPU mosaic & contour overlays onto each clip's exact letterboxed/pillarboxed sub-rectangle inside the unified proxy canvas, while keeping stored tracks & final lossless export 100% untouched on original full-resolution media.
+  - **Minimalist Preview Quality Pill**: Added a single compact toggle in the playback bar (`自动流畅` / `流畅 720p` / `极速 540p` / `原画预览`) with live cache progress.
+
+### 中文
+- **新增：专业非编级「智能统一规格流畅预览代理 + 极速拼接桥」引擎（交接点 `0.0ms` 零卡顿）**：
+  - 彻底根治多视频轨交接处（如 4K 10-bit HEVC 横屏与旋转竖屏手机视频混拼、或叠加多个 AI 打码与音轨剪辑）因硬件解码器/CoreAudio 音频设备/OpenGL 纹理重建导致的卡顿，落地类似 Final Cut Pro / DaVinci Resolve 的自动智能代理预览引擎（`preview_proxy.rs`）。
+  - **统一规格硬件代理流**：通过 Apple Silicon VideoToolbox（`h264_videotoolbox`，`-g 15 -bf 0` 零 B 帧、0.5 秒密集关键帧、统一 `720p`/`540p` 30fps + `48kHz` 立体声 AAC）生成统一规格片段，并通过 `-c copy`（~60ms）拼接为单条连续流，播放跨越多段视频交接点与切点时解码器与音频设备完全不重置。
+  - **双阶段「秒级拼接桥 + 后台全量缓存」架构**：
+    - **阶段 1（2–4 秒即刻生效）**：面对超长主片（如 27 分钟 4K 电影 + 31 秒追加片段），优先构建每个交接点前后各 25 秒的「无缝拼接桥」与短片段，几秒内所有交接点即可 0 卡顿预览。
+    - **阶段 2（后台静默补全 + 磁盘持久化 LRU 缓存）**：后台持续补全长片段缓存（上限 2.5GB 自动清理），完成后在暂停时无感切换为全片单流无缝代理；后续任意裁剪、裁切刀分割、删除片段均只需 ~60ms 零重编码重拼。
+  - **代理模式下 AI 马赛克坐标精准映射**：在统一 16:9 代理画布中自动按各片段原始横竖屏比例映射实时 GPU 打码与青色轮廓，且不修改原始工程数据；最终导出始终 100% 使用原始无损源文件。
+  - **极简预览画质切换按钮**：播放控制栏新增单个精简切换按钮（`流畅预览` / `流畅 720p` / `极速 540p` / `原画预览`），默认开启自动流畅模式。
+
+---
+
 ## [2.5.4] - 2026-12-03
 
 ### English

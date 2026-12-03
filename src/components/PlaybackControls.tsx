@@ -13,6 +13,8 @@ import {
   Sparkles,
   Headphones,
   Subtitles,
+  Zap,
+  Loader2,
 } from 'lucide-react';
 import type {
   EditableAudioTrack,
@@ -23,12 +25,23 @@ import type {
 import { formatTimecode } from '../utils/timecode';
 import { useI18n } from '../i18n';
 
+export type PreviewQualityMode = 'auto' | '720p' | '540p' | 'original';
+
+export interface PreviewProxyUiStatus {
+  active: boolean;
+  stage: 'idle' | 'building' | 'bridge' | 'full';
+  percent: number;
+  quality: string;
+}
+
 interface PlaybackControlsProps {
   disabled: boolean;
   playerState: PlayerStateEvent;
   duration: number;
   fps: number;
   isHdrVideo: boolean;
+  previewQuality?: PreviewQualityMode;
+  proxyStatus?: PreviewProxyUiStatus;
   draftIn: number | null;
   draftOut: number | null;
   audioTracks: EditableAudioTrack[];
@@ -43,6 +56,7 @@ interface PlaybackControlsProps {
   onSetVolume: (vol: number) => void;
   onSetSpeed: (speed: number) => void;
   onToggleHdr: () => void;
+  onCyclePreviewQuality?: () => void;
   onSelectPreviewAudio: (aid: number) => void;
   onSelectPreviewMix?: (mix: MixedAudioTrackConfig) => void;
   onSelectPreviewSubtitle: (sid: number) => void;
@@ -79,6 +93,8 @@ export const PlaybackControls: React.FC<PlaybackControlsProps> = ({
   duration,
   fps,
   isHdrVideo,
+  previewQuality = 'auto',
+  proxyStatus,
   draftIn,
   draftOut,
   audioTracks,
@@ -93,6 +109,7 @@ export const PlaybackControls: React.FC<PlaybackControlsProps> = ({
   onSetVolume,
   onSetSpeed,
   onToggleHdr,
+  onCyclePreviewQuality,
   onSelectPreviewAudio,
   onSelectPreviewMix,
   onSelectPreviewSubtitle,
@@ -448,6 +465,43 @@ export const PlaybackControls: React.FC<PlaybackControlsProps> = ({
             </select>
             <ChevronDown className="w-3 h-3 text-zinc-400 pointer-events-none absolute right-1.5" />
           </div>
+        )}
+
+        {onCyclePreviewQuality && (
+          <button
+            disabled={disabled}
+            onClick={onCyclePreviewQuality}
+            className={`h-7 px-2 rounded-md border text-[10px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-35 ${
+              previewQuality === 'original'
+                ? 'bg-white/[0.05] border-white/[0.08] text-zinc-400 hover:text-zinc-200'
+                : proxyStatus?.active && proxyStatus.stage === 'full'
+                ? 'bg-emerald-500/18 border-emerald-400/45 text-emerald-300'
+                : proxyStatus?.active &&
+                  (proxyStatus.stage === 'building' || proxyStatus.stage === 'bridge')
+                ? 'bg-cyan-500/18 border-cyan-400/50 text-cyan-200'
+                : 'bg-white/[0.05] border-white/[0.08] text-zinc-300 hover:bg-white/[0.1]'
+            }`}
+            title={t('play.proxyTitle')}
+          >
+            {proxyStatus?.active && proxyStatus.stage === 'building' ? (
+              <Loader2 className="w-3 h-3 shrink-0 animate-spin text-cyan-300" />
+            ) : (
+              <Zap className="w-3 h-3 shrink-0" />
+            )}
+            <span>
+              {previewQuality === 'original'
+                ? t('play.proxyOriginal')
+                : proxyStatus?.active && proxyStatus.stage === 'building'
+                ? `${proxyStatus.quality} ${Math.round(proxyStatus.percent)}%`
+                : proxyStatus?.active && proxyStatus.stage === 'bridge'
+                ? `${t('play.proxyBridgeReady')} ${Math.round(proxyStatus.percent)}%`
+                : previewQuality === '540p'
+                ? t('play.proxy540')
+                : previewQuality === '720p' || proxyStatus?.stage === 'full'
+                ? t('play.proxy720')
+                : t('play.proxyAuto')}
+            </span>
+          </button>
         )}
 
         {isHdrVideo && (

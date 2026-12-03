@@ -1368,6 +1368,7 @@ fn init_mpv_instance_macos(lib: &LibMpv) -> Result<MpvHandle, String> {
     let _ = lib.set_option_str(handle, "sub-auto", "no");
     let _ = lib.set_option_str(handle, "audio-file-auto", "no");
     let _ = lib.set_option_str(handle, "video-sync", "audio");
+    let _ = lib.set_option_str(handle, "framedrop", "vo");
     let _ = lib.set_option_str(handle, "gapless-audio", "weak");
     let _ = lib.set_option_str(handle, "tone-mapping", "spline");
     let _ = lib.set_option_str(handle, "hdr-compute-peak", "yes");
@@ -1407,6 +1408,7 @@ fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle, String> {
     let _ = lib.set_option_str(handle, "sub-auto", "no");
     let _ = lib.set_option_str(handle, "audio-file-auto", "no");
     let _ = lib.set_option_str(handle, "video-sync", "audio");
+    let _ = lib.set_option_str(handle, "framedrop", "vo");
     let _ = lib.set_option_str(handle, "gapless-audio", "weak");
 
     let _ = lib.set_option_str(handle, "vo", "gpu-next");
