@@ -1432,6 +1432,52 @@ fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle, String> {
     Ok(handle)
 }
 
+/// Resolves `(osd_w, osd_h, off_x, off_y, draw_w, draw_h)` of the actual rendered video frame
+/// inside libmpv's viewport — accurately handling rotated portrait clips and multi-clip EDL aspect switches!
+fn resolve_video_draw_rect(lib: &LibMpv, handle: MpvHandle) -> (f64, f64, f64, f64, f64, f64) {
+    if let (Some(w), Some(h), Some(ml), Some(mr), Some(mt), Some(mb)) = (
+        lib.get_prop_i64(handle, "osd-dimensions/w"),
+        lib.get_prop_i64(handle, "osd-dimensions/h"),
+        lib.get_prop_i64(handle, "osd-dimensions/ml"),
+        lib.get_prop_i64(handle, "osd-dimensions/mr"),
+        lib.get_prop_i64(handle, "osd-dimensions/mt"),
+        lib.get_prop_i64(handle, "osd-dimensions/mb"),
+    ) {
+        let dw = (w - ml - mr) as f64;
+        let dh = (h - mt - mb) as f64;
+        if w > 16 && h > 16 && dw > 4.0 && dh > 4.0 {
+            return (w as f64, h as f64, ml as f64, mt as f64, dw, dh);
+        }
+    }
+
+    let osd_w = lib.get_prop_i64(handle, "osd-width").unwrap_or(1280).max(16) as f64;
+    let osd_h = lib.get_prop_i64(handle, "osd-height").unwrap_or(720).max(16) as f64;
+    let mut vid_w = lib
+        .get_prop_f64(handle, "video-out-params/dw")
+        .or_else(|| lib.get_prop_f64(handle, "video-params/dw"))
+        .unwrap_or(osd_w)
+        .max(1.0);
+    let mut vid_h = lib
+        .get_prop_f64(handle, "video-out-params/dh")
+        .or_else(|| lib.get_prop_f64(handle, "video-params/dh"))
+        .unwrap_or(osd_h)
+        .max(1.0);
+    let rot = lib
+        .get_prop_i64(handle, "video-out-params/rotate")
+        .or_else(|| lib.get_prop_i64(handle, "video-params/rotate"))
+        .unwrap_or(0);
+    if rot.unsigned_abs() % 180 == 90 {
+        std::mem::swap(&mut vid_w, &mut vid_h);
+    }
+
+    let scale = (osd_w / vid_w).min(osd_h / vid_h);
+    let draw_w = vid_w * scale;
+    let draw_h = vid_h * scale;
+    let off_x = (osd_w - draw_w) * 0.5;
+    let off_y = (osd_h - draw_h) * 0.5;
+    (osd_w, osd_h, off_x, off_y, draw_w, draw_h)
+}
+
 #[cfg(target_os = "macos")]
 fn build_live_mosaic_boxes(
     lib: &LibMpv,
@@ -1452,16 +1498,7 @@ fn build_live_mosaic_boxes(
         return Vec::new();
     }
 
-    let osd_w = lib.get_prop_i64(handle, "osd-width").unwrap_or(1280).max(16) as f64;
-    let osd_h = lib.get_prop_i64(handle, "osd-height").unwrap_or(720).max(16) as f64;
-    let vid_w = lib.get_prop_f64(handle, "video-params/dw").unwrap_or(osd_w).max(1.0);
-    let vid_h = lib.get_prop_f64(handle, "video-params/dh").unwrap_or(osd_h).max(1.0);
-
-    let scale = (osd_w / vid_w).min(osd_h / vid_h);
-    let draw_w = vid_w * scale;
-    let draw_h = vid_h * scale;
-    let off_x = (osd_w - draw_w) * 0.5;
-    let off_y = (osd_h - draw_h) * 0.5;
+    let (osd_w, osd_h, off_x, off_y, draw_w, draw_h) = resolve_video_draw_rect(lib, handle);
 
     active
         .into_iter()
@@ -1560,17 +1597,7 @@ fn update_mosaic_osd_overlay(
         return;
     }
 
-    let osd_w = lib.get_prop_i64(handle, "osd-width").unwrap_or(1280).max(320) as f64;
-    let osd_h = lib.get_prop_i64(handle, "osd-height").unwrap_or(720).max(180) as f64;
-    let vid_w = lib.get_prop_f64(handle, "video-params/dw").unwrap_or(osd_w).max(1.0);
-    let vid_h = lib.get_prop_f64(handle, "video-params/dh").unwrap_or(osd_h).max(1.0);
-
-    // Map normalized [0..1] video coordinates onto exact letterboxed video rect inside OSD viewport
-    let scale = (osd_w / vid_w).min(osd_h / vid_h);
-    let draw_w = vid_w * scale;
-    let draw_h = vid_h * scale;
-    let off_x = (osd_w - draw_w) * 0.5;
-    let off_y = (osd_h - draw_h) * 0.5;
+    let (osd_w, osd_h, off_x, off_y, draw_w, draw_h) = resolve_video_draw_rect(lib, handle);
 
     let mut lines: Vec<String> = Vec::new();
     for (track, b) in active_boxes {

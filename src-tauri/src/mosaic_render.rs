@@ -3,14 +3,91 @@ use rayon::prelude::*;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::exporter::{
     build_vt_vui_metadata_bsf, meta_is_10bit, resolve_hw_smart_encoder, resolve_smart_encoder,
-    ExportRequest, SmartCutVideoMeta,
+    ExportProgressEvent, ExportRequest, ExportVideoClip, SmartCutVideoMeta,
 };
 use crate::mosaic::{sample_mask_bilinear, MosaicTrack, NormalizedBox};
+
+/// Real-time progress emitter passed into mosaic encoding loops so the UI
+/// never appears stuck at 0% during long frame-by-frame hardware/software encoding.
+pub struct MosaicProgressReporter {
+    pub app: AppHandle,
+    pub output_path: String,
+    pub expected_duration: f64,
+    pub pct_base: f64,
+    pub pct_span: f64,
+    pub message: String,
+    pub started: Instant,
+}
+
+impl MosaicProgressReporter {
+    fn emit(&self, frac: f64, processed_sec: f64, clip_elapsed_sec: f64, out_path: &Path) {
+        let clamped_frac = frac.clamp(0.0, 1.0);
+        let pct = (self.pct_base + clamped_frac * self.pct_span).clamp(0.0, 99.0);
+        let speed_x = if clip_elapsed_sec > 0.15 && processed_sec > 0.05 {
+            processed_sec / clip_elapsed_sec
+        } else {
+            0.0
+        };
+        let speed = if speed_x > 0.01 {
+            format!("{speed_x:.2}x")
+        } else {
+            "编码中...".to_string()
+        };
+        let eta_sec = if clamped_frac > 0.02 && clip_elapsed_sec > 0.25 {
+            Some(((1.0 - clamped_frac) / clamped_frac * clip_elapsed_sec).max(0.0))
+        } else {
+            None
+        };
+        let written_bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+        let _ = self.app.emit(
+            "export-progress",
+            ExportProgressEvent {
+                status: "running".into(),
+                percent: pct,
+                out_time_sec: processed_sec,
+                expected_duration_sec: self.expected_duration,
+                speed,
+                written_bytes,
+                message: self.message.clone(),
+                output_path: self.output_path.clone(),
+                eta_sec,
+                write_bytes_per_sec: None,
+                elapsed_sec: Some(self.started.elapsed().as_secs_f64()),
+            },
+        );
+    }
+}
+
+fn spawn_stderr_collector(stderr: Option<tokio::process::ChildStderr>) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut lines = Vec::new();
+        if let Some(err) = stderr {
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if lines.len() < 80 {
+                    lines.push(line);
+                }
+            }
+        }
+        lines.join("\n")
+    })
+}
+
+fn has_track_active_at(tracks: &[MosaicTrack], source_time: f64) -> bool {
+    tracks.iter().any(|t| {
+        t.enabled
+            && !t.keyframes.is_empty()
+            && source_time >= t.start_time - 0.05
+            && source_time <= t.end_time + 0.05
+    })
+}
 
 /// Smoothstep interpolation `3t^2 - 2t^3` on `[0, 1]`.
 #[inline]
@@ -330,6 +407,9 @@ pub fn apply_mosaics_yuv420p8(
     source_time: f64,
     is_bt2020: bool,
 ) {
+    if !has_track_active_at(tracks, source_time) {
+        return;
+    }
     let y_len = w * h;
     let cw = w / 2;
     let ch = h / 2;
@@ -415,6 +495,9 @@ pub fn apply_mosaics_yuv420p10le(
     source_time: f64,
     is_bt2020: bool,
 ) {
+    if !has_track_active_at(tracks, source_time) {
+        return;
+    }
     let y_samples = w * h;
     let cw = w / 2;
     let ch = h / 2;
@@ -507,13 +590,18 @@ pub fn apply_mosaics_yuv420p10le(
     }
 }
 
-/// Probe `(width, height)` via `ffprobe` if `SmartCutVideoMeta` didn't provide them.
-async fn ensure_video_dims(input_path: &str, meta: &SmartCutVideoMeta) -> Result<(usize, usize), String> {
-    if meta.width >= 16 && meta.height >= 16 {
-        return Ok(((meta.width as usize) & !1, (meta.height as usize) & !1));
-    }
-    let ffprobe = crate::bins::find_binary("ffprobe")
-        .ok_or_else(|| "未找到 ffprobe，无法确定视频分辨率".to_string())?;
+/// Probe upright display `(width, height)` via `ffprobe` accounting for rotation / displaymatrix
+/// (so 90°/270° rotated phone videos match FFmpeg's auto-rotated decoded frames & SAM 2.1 coordinates!).
+pub async fn probe_display_video_dims(
+    input_path: &str,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> (usize, usize) {
+    let fb_w = ((fallback_w as usize).max(16)) & !1;
+    let fb_h = ((fallback_h as usize).max(16)) & !1;
+    let Some(ffprobe) = crate::bins::find_binary("ffprobe") else {
+        return (fb_w, fb_h);
+    };
     let mut cmd = Command::new(ffprobe);
     cmd.args([
         "-v",
@@ -521,9 +609,9 @@ async fn ensure_video_dims(input_path: &str, meta: &SmartCutVideoMeta) -> Result
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height",
+        "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
         "-of",
-        "csv=s=x:p=0",
+        "json",
         input_path,
     ])
     .stdin(Stdio::null())
@@ -536,23 +624,64 @@ async fn ensure_video_dims(input_path: &str, meta: &SmartCutVideoMeta) -> Result
         cmd.creation_flags(0x08000000);
     }
 
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("读取视频分辨率失败: {e}"))?;
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let mut parts = txt.trim().split('x');
-    let w = parts
-        .next()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1920)
-        & !1;
-    let h = parts
-        .next()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1080)
-        & !1;
-    Ok((w.max(16), h.max(16)))
+    let Ok(out) = cmd.output().await else {
+        return (fb_w, fb_h);
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return (fb_w, fb_h);
+    };
+    let Some(stream) = val
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .and_then(|a| a.first())
+    else {
+        return (fb_w, fb_h);
+    };
+    let mut w = stream
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(fb_w);
+    let mut h = stream
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(fb_h);
+
+    let mut rot_deg: i64 = stream
+        .get("tags")
+        .and_then(|t| t.get("rotate"))
+        .and_then(|r| {
+            r.as_i64()
+                .or_else(|| r.as_str().and_then(|s| s.parse::<i64>().ok()))
+        })
+        .unwrap_or(0);
+    if rot_deg == 0 {
+        if let Some(sd_arr) = stream.get("side_data_list").and_then(|v| v.as_array()) {
+            for sd in sd_arr {
+                if let Some(r) = sd.get("rotation").and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_f64().map(|f| f.round() as i64))
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                }) {
+                    if r != 0 {
+                        rot_deg = r;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if rot_deg.unsigned_abs() % 180 == 90 {
+        std::mem::swap(&mut w, &mut h);
+    }
+    (((w.max(16)) & !1).max(16), ((h.max(16)) & !1).max(16))
+}
+
+/// Probe `(width, height)` via `ffprobe` if `SmartCutVideoMeta` didn't provide them.
+async fn ensure_video_dims(input_path: &str, meta: &SmartCutVideoMeta) -> Result<(usize, usize), String> {
+    let (w, h) = probe_display_video_dims(input_path, meta.width, meta.height).await;
+    Ok((w, h))
 }
 
 /// Stream-decode a GOP clip `[start, start + duration]` into raw planar YUV (`yuv420p` or 10-bit HDR
@@ -570,6 +699,7 @@ pub async fn encode_mosaic_clip(
     out_path: &Path,
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancelled: &Arc<Mutex<bool>>,
+    progress: Option<&MosaicProgressReporter>,
 ) -> Result<(), String> {
     let sw_encoder = resolve_smart_encoder(&meta.codec_name).unwrap_or("libx265");
     let is_10bit = meta_is_10bit(meta);
@@ -587,6 +717,7 @@ pub async fn encode_mosaic_clip(
             out_path,
             active_pid,
             cancelled,
+            progress,
             hw_encoder,
             is_10bit,
             true,
@@ -614,6 +745,7 @@ pub async fn encode_mosaic_clip(
         out_path,
         active_pid,
         cancelled,
+        progress,
         sw_encoder,
         is_10bit,
         false,
@@ -633,6 +765,7 @@ async fn encode_mosaic_clip_with_encoder(
     out_path: &Path,
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancelled: &Arc<Mutex<bool>>,
+    progress: Option<&MosaicProgressReporter>,
     encoder: &str,
     is_10bit: bool,
     use_hw_decode: bool,
@@ -943,6 +1076,9 @@ async fn encode_mosaic_clip_with_encoder(
 
     let mut dec_out = dec_child.stdout.take().unwrap();
     let mut enc_in = enc_child.stdin.take().unwrap();
+    // Drain BOTH stderr pipes concurrently so neither ffmpeg process can ever deadlock on a full 64KB OS buffer!
+    let dec_stderr_task = spawn_stderr_collector(dec_child.stderr.take());
+    let enc_stderr_task = spawn_stderr_collector(enc_child.stderr.take());
 
     // Filter only enabled mosaic tracks overlapping this clip window
     let clip_tracks: Vec<MosaicTrack> = req
@@ -956,6 +1092,10 @@ async fn encode_mosaic_clip_with_encoder(
         })
         .cloned()
         .collect();
+
+    let total_frames = (clip_dur * fps).max(1.0);
+    let clip_started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
 
     let mut buf = vec![0u8; frame_bytes];
     let mut frame_idx = 0usize;
@@ -985,7 +1125,7 @@ async fn encode_mosaic_clip_with_encoder(
         }
 
         let source_time = start + frame_idx as f64 / fps;
-        if !clip_tracks.is_empty() {
+        if !clip_tracks.is_empty() && has_track_active_at(&clip_tracks, source_time) {
             if is_10bit {
                 apply_mosaics_yuv420p10le(&mut buf, w, h, &clip_tracks, source_time, is_bt2020);
             } else {
@@ -998,39 +1138,564 @@ async fn encode_mosaic_clip_with_encoder(
             break;
         }
         frame_idx += 1;
+
+        if let Some(rep) = progress {
+            if last_emit.elapsed() >= Duration::from_millis(180) {
+                let processed_sec = frame_idx as f64 / fps;
+                rep.emit(
+                    frame_idx as f64 / total_frames,
+                    processed_sec,
+                    clip_started.elapsed().as_secs_f64(),
+                    out_path,
+                );
+                last_emit = Instant::now();
+            }
+        }
     }
 
     drop(enc_in);
-    let dec_output = dec_child
-        .wait_with_output()
+    let dec_status = dec_child
+        .wait()
         .await
         .map_err(|e| format!("等待打码解码进程失败: {e}"))?;
-    let enc_output = enc_child
-        .wait_with_output()
+    let enc_status = enc_child
+        .wait()
         .await
         .map_err(|e| format!("等待打码编码进程失败: {e}"))?;
+    let dec_stderr = dec_stderr_task.await.unwrap_or_default();
+    let enc_stderr = enc_stderr_task.await.unwrap_or_default();
     *active_pid.lock() = None;
 
     if *cancelled.lock() {
         return Err("导出已取消".to_string());
     }
-    if !dec_output.status.success() {
-        let dec_stderr = String::from_utf8_lossy(&dec_output.stderr);
+    if !dec_status.success() {
         return Err(format!("打码片段解码失败: {}", dec_stderr.trim()));
     }
     if let Some(e) = pipe_err {
         return Err(e);
     }
     if frame_idx == 0 {
-        let dec_stderr = String::from_utf8_lossy(&dec_output.stderr);
         return Err(format!(
             "打码片段未解码出任何视频帧 (start={start:.3}s, dur={clip_dur:.3}s): {}",
             dec_stderr.trim()
         ));
     }
-    if !enc_output.status.success() {
-        let stderr = String::from_utf8_lossy(&enc_output.stderr);
-        return Err(format!("打码片段编码失败: {}", stderr.trim()));
+    if !enc_status.success() {
+        return Err(format!("打码片段编码失败: {}", enc_stderr.trim()));
+    }
+    if let Some(rep) = progress {
+        rep.emit(
+            1.0,
+            frame_idx as f64 / fps,
+            clip_started.elapsed().as_secs_f64(),
+            out_path,
+        );
+    }
+    Ok(())
+}
+
+/// Multi-clip per-segment mosaic + hardware normalization in ONE single pass:
+/// 1) Decodes `clip` at its own upright display resolution (matching SAM 2.1's native coordinates!),
+/// 2) Renders only `clip_tracks` (already shifted into clip-local source timestamps) in Rust,
+/// 3) Hardware-scales/pads/encodes to match `primary` spec directly into Annex-B MPEG-TS (or MKV)
+///    so all unmosaicked sibling clips remain 100% `-c:v copy` zero-reencode!
+#[allow(clippy::too_many_arguments)]
+pub async fn encode_multiclip_mosaic_segment(
+    ffmpeg: &Path,
+    primary: &ExportVideoClip,
+    primary_meta: Option<&SmartCutVideoMeta>,
+    clip: &ExportVideoClip,
+    clip_tracks: &[MosaicTrack],
+    duration: f64,
+    want_audio: bool,
+    temp_fmt: &str,
+    out_path: &Path,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    cancelled: &Arc<Mutex<bool>>,
+    progress: Option<&MosaicProgressReporter>,
+) -> Result<(), String> {
+    let target_codec = primary
+        .codec_name
+        .as_deref()
+        .or_else(|| primary_meta.map(|m| m.codec_name.as_str()))
+        .unwrap_or("hevc");
+    let target_pix = primary
+        .pix_fmt
+        .as_deref()
+        .or_else(|| primary_meta.and_then(|m| m.pix_fmt.as_deref()))
+        .unwrap_or("yuv420p");
+    let is_10bit = target_pix.contains("10") || target_pix.contains("p010");
+    let sw_encoder = resolve_smart_encoder(target_codec).unwrap_or("libx265");
+
+    if let Some(hw_encoder) = resolve_hw_smart_encoder(target_codec, is_10bit) {
+        match encode_multiclip_mosaic_segment_with_encoder(
+            ffmpeg,
+            primary,
+            primary_meta,
+            clip,
+            clip_tracks,
+            duration,
+            want_audio,
+            temp_fmt,
+            out_path,
+            active_pid,
+            cancelled,
+            progress,
+            hw_encoder,
+            is_10bit,
+            true,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(_) if *cancelled.lock() => return Err("导出已取消".to_string()),
+            Err(hw_err) => {
+                eprintln!(
+                    "[HDRCut MultiClip Mosaic] VideoToolbox ({hw_encoder}) fallback to {sw_encoder}: {hw_err}"
+                );
+            }
+        }
+    }
+
+    encode_multiclip_mosaic_segment_with_encoder(
+        ffmpeg,
+        primary,
+        primary_meta,
+        clip,
+        clip_tracks,
+        duration,
+        want_audio,
+        temp_fmt,
+        out_path,
+        active_pid,
+        cancelled,
+        progress,
+        sw_encoder,
+        is_10bit,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn encode_multiclip_mosaic_segment_with_encoder(
+    ffmpeg: &Path,
+    primary: &ExportVideoClip,
+    primary_meta: Option<&SmartCutVideoMeta>,
+    clip: &ExportVideoClip,
+    clip_tracks: &[MosaicTrack],
+    duration: f64,
+    want_audio: bool,
+    temp_fmt: &str,
+    out_path: &Path,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    cancelled: &Arc<Mutex<bool>>,
+    progress: Option<&MosaicProgressReporter>,
+    encoder: &str,
+    is_10bit: bool,
+    use_hw_decode: bool,
+) -> Result<(), String> {
+    let (dec_w, dec_h) = probe_display_video_dims(
+        &clip.file_path,
+        clip.width.unwrap_or(1920),
+        clip.height.unwrap_or(1080),
+    )
+    .await;
+
+    let target_w = (primary
+        .width
+        .or_else(|| primary_meta.map(|m| m.width))
+        .filter(|w| *w >= 64)
+        .unwrap_or(dec_w as u32) as usize)
+        & !1;
+    let target_h = (primary
+        .height
+        .or_else(|| primary_meta.map(|m| m.height))
+        .filter(|h| *h >= 64)
+        .unwrap_or(dec_h as u32) as usize)
+        & !1;
+    let target_fps = primary
+        .fps
+        .or_else(|| primary_meta.map(|m| m.fps))
+        .filter(|f| *f >= 1.0 && *f <= 240.0)
+        .unwrap_or(30.0);
+
+    let is_bt2020 = clip
+        .color_transfer
+        .as_deref()
+        .map(|t| t == "smpte2084" || t == "arib-std-b67")
+        .unwrap_or(false)
+        || primary_meta
+            .and_then(|m| m.color_primaries.as_deref())
+            .map(|p| p.contains("2020"))
+            .unwrap_or(false);
+
+    // Pipe clip at its own bit depth (10-bit only when clip or target is 10-bit) for max speed
+    let clip_is_10bit = clip
+        .pix_fmt
+        .as_deref()
+        .map(|p| p.contains("10") || p.contains("p010"))
+        .unwrap_or(false);
+    let pipe_10bit = is_10bit && clip_is_10bit;
+    let pipe_pix_fmt = if pipe_10bit { "yuv420p10le" } else { "yuv420p" };
+    let bytes_per_sample = if pipe_10bit { 2usize } else { 1usize };
+    let frame_bytes = (dec_w * dec_h + 2 * (dec_w / 2) * (dec_h / 2)) * bytes_per_sample;
+    let clip_dur = duration.max(0.05);
+    let start = clip.source_start.max(0.0);
+
+    // 1) Decoder: extracts upright display-oriented frames of THIS clip at target_fps
+    let mut dec_args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    if use_hw_decode {
+        crate::ai_tracker::push_hwaccel_decode_args(&mut dec_args);
+    }
+    if start > 0.005 {
+        dec_args.extend(["-ss".into(), format!("{start:.6}")]);
+    }
+    dec_args.extend([
+        "-t".into(),
+        format!("{clip_dur:.6}"),
+        "-i".into(),
+        clip.file_path.clone(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-fps_mode".into(),
+        "cfr".into(),
+        "-r".into(),
+        format!("{target_fps:.6}"),
+        "-vf".into(),
+        format!("scale={dec_w}:{dec_h},format={pipe_pix_fmt}"),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        pipe_pix_fmt.into(),
+        "pipe:1".into(),
+    ]);
+
+    let mut dec_cmd = Command::new(ffmpeg);
+    dec_cmd
+        .args(&dec_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        dec_cmd.creation_flags(0x08000000);
+    }
+
+    // 2) Encoder: scales/pads mosaicked upright clip to primary spec + encodes audio cleanly
+    let mut enc_args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        pipe_pix_fmt.into(),
+        "-s:v".into(),
+        format!("{dec_w}x{dec_h}"),
+        "-r".into(),
+        format!("{target_fps:.6}"),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
+
+    if want_audio {
+        if clip.has_audio {
+            if start > 0.005 {
+                enc_args.extend(["-ss".into(), format!("{start:.6}")]);
+            }
+            enc_args.extend([
+                "-t".into(),
+                format!("{clip_dur:.6}"),
+                "-i".into(),
+                clip.file_path.clone(),
+            ]);
+        } else {
+            enc_args.extend([
+                "-f".into(),
+                "lavfi".into(),
+                "-t".into(),
+                format!("{clip_dur:.6}"),
+                "-i".into(),
+                "anullsrc=r=48000:cl=stereo".into(),
+            ]);
+        }
+    }
+
+    enc_args.extend(["-map".into(), "0:v:0".into()]);
+    if dec_w != target_w || dec_h != target_h {
+        enc_args.extend([
+            "-vf".into(),
+            format!(
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
+            ),
+        ]);
+    }
+
+    enc_args.extend(["-c:v".into(), encoder.into()]);
+    let out_pix_fmt: &str = match encoder {
+        "hevc_videotoolbox" => {
+            if is_10bit {
+                "p010le"
+            } else {
+                "nv12"
+            }
+        }
+        "h264_videotoolbox" => "nv12",
+        "prores_videotoolbox" => "yuv422p10le",
+        _ => {
+            if is_10bit {
+                "yuv420p10le"
+            } else {
+                "yuv420p"
+            }
+        }
+    };
+    enc_args.extend(["-pix_fmt".into(), out_pix_fmt.into()]);
+
+    if let Some(meta) = primary_meta {
+        if let Some(ref cp) = meta.color_primaries {
+            if !cp.is_empty() && cp != "unknown" {
+                enc_args.extend(["-color_primaries".into(), cp.clone()]);
+            }
+        }
+        if let Some(ref ct) = meta.color_transfer {
+            if !ct.is_empty() && ct != "unknown" {
+                enc_args.extend(["-color_trc".into(), ct.clone()]);
+            }
+        }
+        if let Some(ref cs) = meta.color_space {
+            if !cs.is_empty() && cs != "unknown" {
+                enc_args.extend(["-colorspace".into(), cs.clone()]);
+            }
+        }
+        if let Some(ref cr) = meta.color_range {
+            if !cr.is_empty() && cr != "unknown" {
+                enc_args.extend(["-color_range".into(), cr.clone()]);
+            }
+        }
+    }
+
+    match encoder {
+        "hevc_videotoolbox" => {
+            enc_args.extend([
+                "-profile:v".into(),
+                if is_10bit { "main10" } else { "main" }.into(),
+                "-q:v".into(),
+                "72".into(),
+                "-allow_sw".into(),
+                "1".into(),
+            ]);
+            if temp_fmt != "matroska" && temp_fmt != "mpegts" {
+                enc_args.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+            if let Some(meta) = primary_meta {
+                if let Some(bsf) = build_vt_vui_metadata_bsf(encoder, meta) {
+                    enc_args.extend(["-bsf:v".into(), bsf]);
+                }
+            }
+        }
+        "h264_videotoolbox" => {
+            enc_args.extend([
+                "-profile:v".into(),
+                "high".into(),
+                "-q:v".into(),
+                "72".into(),
+                "-allow_sw".into(),
+                "1".into(),
+            ]);
+            if let Some(meta) = primary_meta {
+                if let Some(bsf) = build_vt_vui_metadata_bsf(encoder, meta) {
+                    enc_args.extend(["-bsf:v".into(), bsf]);
+                }
+            }
+        }
+        "libx265" => {
+            enc_args.extend([
+                "-crf".into(),
+                "17".into(),
+                "-preset".into(),
+                "fast".into(),
+                "-x265-params".into(),
+                "repeat-headers=1:open-gop=0:log-level=error".into(),
+            ]);
+        }
+        "libx264" => {
+            enc_args.extend([
+                "-crf".into(),
+                "17".into(),
+                "-preset".into(),
+                "fast".into(),
+                "-x264-params".into(),
+                "repeat-headers=1:open-gop=0".into(),
+            ]);
+        }
+        "libvpx-vp9" => {
+            enc_args.extend(["-crf".into(), "18".into(), "-b:v".into(), "0".into(), "-row-mt".into(), "1".into()]);
+        }
+        "libsvtav1" => {
+            enc_args.extend(["-crf".into(), "18".into(), "-preset".into(), "8".into()]);
+        }
+        _ => {}
+    }
+
+    if want_audio {
+        enc_args.extend([
+            "-map".into(),
+            "1:a:0?".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+            "-shortest".into(),
+        ]);
+    } else {
+        enc_args.push("-an".into());
+    }
+
+    enc_args.extend([
+        "-f".into(),
+        temp_fmt.into(),
+        out_path.to_string_lossy().to_string(),
+    ]);
+
+    let mut enc_cmd = Command::new(ffmpeg);
+    enc_cmd
+        .args(&enc_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        enc_cmd.creation_flags(0x08000000);
+    }
+
+    let mut dec_child = dec_cmd
+        .spawn()
+        .map_err(|e| format!("启动多段打码解码进程失败: {e}"))?;
+    let mut enc_child = enc_cmd.spawn().map_err(|e| {
+        let _ = dec_child.start_kill();
+        format!("启动多段打码编码进程失败: {e}")
+    })?;
+
+    *active_pid.lock() = enc_child.id();
+
+    let mut dec_out = dec_child.stdout.take().unwrap();
+    let mut enc_in = enc_child.stdin.take().unwrap();
+    let dec_stderr_task = spawn_stderr_collector(dec_child.stderr.take());
+    let enc_stderr_task = spawn_stderr_collector(enc_child.stderr.take());
+
+    let total_frames = (clip_dur * target_fps).max(1.0);
+    let clip_started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    let mut buf = vec![0u8; frame_bytes];
+    let mut frame_idx = 0usize;
+    let mut pipe_err: Option<String> = None;
+
+    loop {
+        if *cancelled.lock() {
+            let _ = dec_child.kill().await;
+            let _ = enc_child.kill().await;
+            *active_pid.lock() = None;
+            return Err("导出已取消".to_string());
+        }
+
+        let mut read_total = 0usize;
+        while read_total < frame_bytes {
+            match dec_out.read(&mut buf[read_total..]).await {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(e) => {
+                    pipe_err = Some(format!("读取多段打码帧失败: {e}"));
+                    break;
+                }
+            }
+        }
+        if pipe_err.is_some() || read_total < frame_bytes {
+            break;
+        }
+
+        let source_time = start + frame_idx as f64 / target_fps;
+        if !clip_tracks.is_empty() && has_track_active_at(clip_tracks, source_time) {
+            if pipe_10bit {
+                apply_mosaics_yuv420p10le(&mut buf, dec_w, dec_h, clip_tracks, source_time, is_bt2020);
+            } else {
+                apply_mosaics_yuv420p8(&mut buf, dec_w, dec_h, clip_tracks, source_time, is_bt2020);
+            }
+        }
+
+        if let Err(e) = enc_in.write_all(&buf).await {
+            pipe_err = Some(format!("写入多段打码编码帧失败: {e}"));
+            break;
+        }
+        frame_idx += 1;
+
+        if let Some(rep) = progress {
+            if last_emit.elapsed() >= Duration::from_millis(180) {
+                let processed_sec = frame_idx as f64 / target_fps;
+                rep.emit(
+                    frame_idx as f64 / total_frames,
+                    processed_sec,
+                    clip_started.elapsed().as_secs_f64(),
+                    out_path,
+                );
+                last_emit = Instant::now();
+            }
+        }
+    }
+
+    drop(enc_in);
+    let dec_status = dec_child
+        .wait()
+        .await
+        .map_err(|e| format!("等待多段打码解码进程失败: {e}"))?;
+    let enc_status = enc_child
+        .wait()
+        .await
+        .map_err(|e| format!("等待多段打码编码进程失败: {e}"))?;
+    let dec_stderr = dec_stderr_task.await.unwrap_or_default();
+    let enc_stderr = enc_stderr_task.await.unwrap_or_default();
+    *active_pid.lock() = None;
+
+    if *cancelled.lock() {
+        return Err("导出已取消".to_string());
+    }
+    if !dec_status.success() {
+        return Err(format!("多段打码解码失败: {}", dec_stderr.trim()));
+    }
+    if let Some(e) = pipe_err {
+        return Err(e);
+    }
+    if frame_idx == 0 {
+        return Err(format!(
+            "多段打码未解码出视频帧 (start={start:.3}s, dur={clip_dur:.3}s): {}",
+            dec_stderr.trim()
+        ));
+    }
+    if !enc_status.success() {
+        return Err(format!("多段打码编码失败: {}", enc_stderr.trim()));
+    }
+    if let Some(rep) = progress {
+        rep.emit(
+            1.0,
+            frame_idx as f64 / target_fps,
+            clip_started.elapsed().as_secs_f64(),
+            out_path,
+        );
     }
     Ok(())
 }
@@ -1309,6 +1974,7 @@ mod tests {
             &clip_mov,
             &active_pid,
             &cancelled,
+            None,
         )
         .await
         .expect("encode_mosaic_clip should succeed");

@@ -7,6 +7,26 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.5.4] - 2026-12-03
+
+### English
+- **Fixed: Multi-Clip + Mosaic Export Stuck at 0% (and Eliminated Unnecessary Full-Timeline Re-Encoding)**:
+  - Previously, exporting a multi-clip project containing a mosaic stitched the entire timeline first (e.g. 27 minutes of 4K H.265 + 31s mosaicked clip) and then sent all 27 minutes through `encode_mosaic_clip` with zero progress reporting and un-drained `stderr` pipes (risking 64KB OS pipe deadlock).
+  - Upgraded `run_multi_clip_export` to render mosaics **per-clip** in ONE hardware-accelerated pass (`encode_multiclip_mosaic_segment`) at each clip's upright native display resolution (auto-handling rotated portrait phone videos so SAM 2.1 coordinates match pixel-for-pixel!) while keeping all unmosaicked clips **100% `-c:v copy` zero re-encoding**, spliced seamlessly via Annex-B MPEG-TS intermediates (`hevc_mp4toannexb` / `h264_mp4toannexb` + `hev1` MP4 tag) with zero SPS/RPS decoder errors.
+  - Added concurrent async `stderr` draining for both decoder and encoder FFmpeg processes, zero-allocation fast-path skipping on 10-bit frames without active mosaics, and smooth real-time progress reporting (`percent`, encoding `speed`, `eta_sec`, `written_bytes`) across all mosaic exports.
+- **Fixed: Live GPU Mosaic Contour Outline Misaligned on Rotated Portrait / Multi-Clip EDL Videos**:
+  - Updated `build_live_mosaic_boxes` and `update_mosaic_osd_overlay` in `mpv_player.rs` to query `libmpv`'s `osd-dimensions/{w,h,ml,mr,mt,mb}` (and `video-out-params/dw,dh,rotate` fallback) so live mosaic preview & cyan selection contours align pixel-accurately on rotated vertical clips.
+
+### 中文
+- **修复：多视频轨拼接 + 局部打码导出长时间卡在 `0%`（同时彻底消除未打码长视频被整片重编码的问题）**：
+  - 修复此前多片段含打码导出时会先拼接整条时间轴（例如 26 分钟 4K H.265 原片 + 31 秒打码片段），再将整条 27 分钟视频送入打码编码管线且未实时回报进度、未并发排空子进程 `stderr`（易触发 64KB 管道死锁）的问题。
+  - 升级 `run_multi_clip_export` 为**按片段精准打码**：仅对存在打码轨道的片段在单次硬件加速管线（`encode_multiclip_mosaic_segment`）中按其原始竖屏/旋转显示分辨率精准渲染 SAM 2.1 马赛克并对齐目标规格，**其余未打码片段 100% 保持 `-c:v copy` 零重编码**，并通过 Annex-B MPEG-TS 中间件（`hevc_mp4toannexb` / `h264_mp4toannexb` + MP4 `hev1` 标签）实现无损无缝拼接与 0 解码错误。
+  - 为打码解码/编码双进程增加并发 `stderr` 排空防止死锁；对无激活打码的 10-bit HDR 帧增加零拷贝快路径跳过；接入实时帧级进度回传（百分比、编码倍速、预计剩余时间与写入字节数），导出进度不再卡在 `0%`。
+- **修复：旋转竖屏视频 / 多段 EDL 预览时实时马赛克青色轮廓偏移**：
+  - `mpv_player.rs` 优先读取 `libmpv` 的 `osd-dimensions`（含实际画面边距与旋转后尺寸），确保竖屏手机视频的实时 GPU 马赛克与青色轮廓精准贴合主体。
+
+---
+
 ## [2.5.3] - 2026-12-03
 
 ### English

@@ -547,6 +547,27 @@ impl ExportManager {
                         temp_files.push(clip_path.clone());
 
                         if has_mosaic {
+                            let clip_pct_base = if reencode_total > 0 {
+                                ((reencode_done - 1) as f64 / reencode_total as f64) * 76.0
+                            } else {
+                                0.0
+                            };
+                            let clip_pct_span = if reencode_total > 0 {
+                                76.0 / reencode_total as f64
+                            } else {
+                                76.0
+                            };
+                            let reporter = crate::mosaic_render::MosaicProgressReporter {
+                                app: app.clone(),
+                                output_path: req.output_path.clone(),
+                                expected_duration,
+                                pct_base: clip_pct_base,
+                                pct_span: clip_pct_span,
+                                message: format!(
+                                    "智能打码硬件加速编码 ({reencode_done}/{reencode_total})..."
+                                ),
+                                started: total_started,
+                            };
                             crate::mosaic_render::encode_mosaic_clip(
                                 ffmpeg,
                                 req,
@@ -558,6 +579,7 @@ impl ExportManager {
                                 &clip_path,
                                 &self.active_pid,
                                 &self.cancelled,
+                                Some(&reporter),
                             )
                             .await?;
                         } else {
@@ -586,7 +608,7 @@ impl ExportManager {
             }
 
             if reencode_total > 0 {
-                progress_base_pct = if has_mosaics { 28.0 } else { 24.0 };
+                progress_base_pct = if has_mosaics { 78.0 } else { 24.0 };
             }
 
             let concat_path = std::env::temp_dir()
@@ -1580,10 +1602,49 @@ impl ExportManager {
         }
 
         let primary = &merged[0];
+        let primary_codec = primary
+            .codec_name
+            .as_deref()
+            .or_else(|| req.video_meta.as_ref().map(|m| m.codec_name.as_str()))
+            .unwrap_or("hevc")
+            .to_ascii_lowercase();
         let any_has_audio = merged.iter().any(|c| c.has_audio);
         let all_same_audio_presence = merged.iter().all(|c| c.has_audio == any_has_audio);
         let all_compatible = all_same_audio_presence
             && merged.iter().all(|c| clips_stream_compatible(primary, c));
+
+        // Map each merged clip's unified timeline range [tl_start, tl_end] and slice any overlapping
+        // mosaic tracks directly into clip-local source timestamps so unmosaicked clips stay 100% `-c:v copy`!
+        let mut clip_mosaic_slices: Vec<Vec<crate::mosaic::MosaicTrack>> =
+            Vec::with_capacity(merged.len());
+        let mut tl_cursor = 0.0_f64;
+        for clip in &merged {
+            let clip_dur = (clip.source_end - clip.source_start).max(0.05);
+            let tl_start = tl_cursor;
+            let tl_end = tl_cursor + clip_dur;
+            tl_cursor = tl_end;
+            clip_mosaic_slices.push(slice_mosaics_for_clip(
+                &req.mosaic_tracks,
+                tl_start,
+                tl_end,
+                clip.source_start,
+            ));
+        }
+        let any_clip_has_mosaic = clip_mosaic_slices.iter().any(|v| !v.is_empty());
+        let any_reencoded_clip = !all_compatible || any_clip_has_mosaic;
+
+        // When splicing `-c:v copy` clips with hardware-encoded (normalized/mosaicked) clips for H.264/HEVC,
+        // use Annex-B MPEG-TS intermediates so every IDR carries in-band VPS/SPS/PPS with ZERO decode errors!
+        let use_annexb_ts = any_reencoded_clip
+            && (primary_codec.contains("hevc")
+                || primary_codec.contains("265")
+                || primary_codec.contains("h264")
+                || primary_codec.contains("avc"));
+        let (temp_ext, temp_fmt) = if use_annexb_ts {
+            ("ts", "mpegts")
+        } else {
+            ("mkv", "matroska")
+        };
 
         let out_fmt = req.output_format.trim().to_ascii_lowercase();
         let is_mp4 = out_fmt == "mp4"
@@ -1591,11 +1652,11 @@ impl ExportManager {
                 .output_path
                 .to_ascii_lowercase()
                 .ends_with(".mp4");
-        let has_mosaics = has_active_mosaics(req);
-        let needs_intermediate_target = req.advanced.is_some() || has_mosaics;
+        // Mosaics are already rendered per-clip right here; only Advanced Export needs a follow-up pass.
+        let needs_intermediate_target = req.advanced.is_some();
 
-        // Prepare ffconcat manifest: compatible clips reference source files directly (0 temp copy!),
-        // incompatible clips are hardware-normalized into temp MKVs matching primary spec.
+        // Prepare ffconcat manifest: compatible unmosaicked clips stay 100% `-c:v copy`,
+        // only mosaicked or heterogeneous clips are hardware-encoded in ONE pass!
         let concat_path = std::env::temp_dir()
             .join(format!("hdrcut_multiclip_{}.ffconcat", uuid::Uuid::new_v4()));
         temp_files.push(concat_path.clone());
@@ -1603,6 +1664,7 @@ impl ExportManager {
         let mut manifest = String::from("ffconcat version 1.0\n");
         let total_clips = merged.len();
         let mut normalized_count = 0usize;
+        let mut mosaicked_count = 0usize;
 
         for (idx, clip) in merged.iter().enumerate() {
             if *self.cancelled.lock() {
@@ -1610,29 +1672,91 @@ impl ExportManager {
             }
 
             let clip_dur = (clip.source_end - clip.source_start).max(0.05);
+            let clip_tracks = &clip_mosaic_slices[idx];
+            let clip_has_mosaic = !clip_tracks.is_empty();
             let is_compat = clips_stream_compatible(primary, clip)
                 && (clip.has_audio == any_has_audio);
+            let step_base = (idx as f64 / total_clips.max(1) as f64) * 74.0;
+            let step_span = 74.0 / total_clips.max(1) as f64;
 
-            if is_compat && all_compatible {
+            if !clip_has_mosaic && is_compat && !any_reencoded_clip {
                 let esc = escape_ffconcat_path(&clip.file_path);
                 manifest.push_str(&format!("file '{esc}'\n"));
                 if clip.source_start > 0.005 {
                     manifest.push_str(&format!("inpoint {:.6}\n", clip.source_start));
                 }
                 manifest.push_str(&format!("outpoint {:.6}\n", clip.source_end));
-            } else if is_compat {
-                // Keep video 100% lossless (-c:v copy) while aligning container/audio framing with normalized siblings
+            } else if clip_has_mosaic {
+                mosaicked_count += 1;
+                if !is_compat {
+                    normalized_count += 1;
+                }
+                let msg = format!(
+                    "硬件加速渲染打码片段 [{}/{}]（未打码片段保持 100% 零重编码）...",
+                    idx + 1,
+                    total_clips
+                );
                 let _ = app.emit(
                     "export-progress",
                     ExportProgressEvent {
                         status: "running".into(),
-                        percent: (idx as f64 / total_clips.max(1) as f64) * 55.0,
+                        percent: step_base,
                         out_time_sec: 0.0,
                         expected_duration_sec: expected_duration,
-                        speed: String::new(),
+                        speed: "准备打码...".into(),
+                        written_bytes: 0,
+                        message: msg.clone(),
+                        output_path: req.output_path.clone(),
+                        eta_sec: None,
+                        write_bytes_per_sec: None,
+                        elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
+                    },
+                );
+                let tmp_clip = std::env::temp_dir().join(format!(
+                    "hdrcut_mmosaic_{}_{}.{temp_ext}",
+                    idx,
+                    uuid::Uuid::new_v4()
+                ));
+                temp_files.push(tmp_clip.clone());
+                let reporter = crate::mosaic_render::MosaicProgressReporter {
+                    app: app.clone(),
+                    output_path: req.output_path.clone(),
+                    expected_duration,
+                    pct_base: step_base,
+                    pct_span: step_span,
+                    message: msg,
+                    started: total_started,
+                };
+                crate::mosaic_render::encode_multiclip_mosaic_segment(
+                    ffmpeg,
+                    primary,
+                    req.video_meta.as_ref(),
+                    clip,
+                    clip_tracks,
+                    clip_dur,
+                    any_has_audio,
+                    temp_fmt,
+                    &tmp_clip,
+                    &self.active_pid,
+                    &self.cancelled,
+                    Some(&reporter),
+                )
+                .await?;
+                let esc = escape_ffconcat_path(&tmp_clip.to_string_lossy());
+                manifest.push_str(&format!("file '{esc}'\n"));
+            } else if is_compat {
+                // Keep video 100% lossless (-c:v copy) while aligning container/Annex-B headers with siblings
+                let _ = app.emit(
+                    "export-progress",
+                    ExportProgressEvent {
+                        status: "running".into(),
+                        percent: step_base,
+                        out_time_sec: 0.0,
+                        expected_duration_sec: expected_duration,
+                        speed: "无损直拷".into(),
                         written_bytes: 0,
                         message: format!(
-                            "无损切分片段 [{}/{}]（视频零重编码）...",
+                            "无损直拷片段 [{}/{}]（视频 100% 零重编码）...",
                             idx + 1,
                             total_clips
                         ),
@@ -1642,14 +1766,19 @@ impl ExportManager {
                         elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
                     },
                 );
-                let tmp_clip = std::env::temp_dir()
-                    .join(format!("hdrcut_mclip_{}_{}.mkv", idx, uuid::Uuid::new_v4()));
+                let tmp_clip = std::env::temp_dir().join(format!(
+                    "hdrcut_mclip_{}_{}.{temp_ext}",
+                    idx,
+                    uuid::Uuid::new_v4()
+                ));
                 temp_files.push(tmp_clip.clone());
                 self.prepare_lossless_sibling_clip(
                     ffmpeg,
                     clip,
+                    &primary_codec,
                     clip_dur,
                     any_has_audio,
+                    temp_fmt,
                     &tmp_clip,
                 )
                 .await?;
@@ -1661,10 +1790,10 @@ impl ExportManager {
                     "export-progress",
                     ExportProgressEvent {
                         status: "running".into(),
-                        percent: (idx as f64 / total_clips.max(1) as f64) * 55.0,
+                        percent: step_base,
                         out_time_sec: 0.0,
                         expected_duration_sec: expected_duration,
-                        speed: String::new(),
+                        speed: "硬件对齐".into(),
                         written_bytes: 0,
                         message: format!(
                             "硬件对齐异构视频片段 [{}/{}]...",
@@ -1677,8 +1806,11 @@ impl ExportManager {
                         elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
                     },
                 );
-                let tmp_clip = std::env::temp_dir()
-                    .join(format!("hdrcut_mnorm_{}_{}.mkv", idx, uuid::Uuid::new_v4()));
+                let tmp_clip = std::env::temp_dir().join(format!(
+                    "hdrcut_mnorm_{}_{}.{temp_ext}",
+                    idx,
+                    uuid::Uuid::new_v4()
+                ));
                 temp_files.push(tmp_clip.clone());
                 self.normalize_clip_to_primary(
                     ffmpeg,
@@ -1687,6 +1819,7 @@ impl ExportManager {
                     clip,
                     clip_dur,
                     any_has_audio,
+                    temp_fmt,
                     &tmp_clip,
                 )
                 .await?;
@@ -1698,7 +1831,7 @@ impl ExportManager {
         std::fs::write(&concat_path, &manifest)
             .map_err(|e| format!("写入多片段拼接清单失败: {e}"))?;
 
-        // Choose final destination (or intermediate stitched MKV if Advanced Export / Mosaics follow)
+        // Choose final destination (or intermediate stitched MKV if Advanced Export follows)
         let stitch_out = if needs_intermediate_target {
             let p = std::env::temp_dir()
                 .join(format!("hdrcut_mstitched_{}.mkv", uuid::Uuid::new_v4()));
@@ -1730,6 +1863,10 @@ impl ExportManager {
         }
         args.extend(["-c".into(), "copy".into()]);
         if !needs_intermediate_target && is_mp4 {
+            if use_annexb_ts && (primary_codec.contains("hevc") || primary_codec.contains("265")) {
+                // `hev1` permits in-band VPS/SPS/PPS at splice points in MP4 containers
+                args.extend(["-tag:v".into(), "hev1".into()]);
+            }
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
         args.push(stitch_out.to_string_lossy().to_string());
@@ -1762,9 +1899,9 @@ impl ExportManager {
             summarize_ffmpeg_stderr(lines, 100)
         });
 
-        let pct_base = if all_compatible { 0.0 } else { 60.0 };
+        let pct_base = if !any_reencoded_clip { 0.0 } else { 75.0 };
         let pct_span = if needs_intermediate_target {
-            (40.0_f64).min(95.0 - pct_base)
+            (20.0_f64).min(95.0 - pct_base)
         } else {
             99.0 - pct_base
         };
@@ -1845,11 +1982,13 @@ impl ExportManager {
             return Err(msg);
         }
 
-        // If Advanced Export or Mosaics are requested on top of multi-clip, delegate cleanly on stitched file
+        // If Advanced Export is requested on top of multi-clip, delegate cleanly on stitched file
+        // (mosaics are already burned into their exact clips, so clear mosaic_tracks to avoid double-rendering!)
         if needs_intermediate_target {
             let mut sub_req = req.clone();
             sub_req.input_path = stitch_out.to_string_lossy().to_string();
             sub_req.video_clips.clear();
+            sub_req.mosaic_tracks.clear();
             sub_req.is_full_file = true;
             sub_req.total_source_duration = expected_duration;
             sub_req.kept_segments = vec![ExportSegment {
@@ -1885,7 +2024,11 @@ impl ExportManager {
             None
         };
         let fmt_label = if is_mp4 { "MP4" } else { "MKV" };
-        let done_msg = if normalized_count == 0 {
+        let done_msg = if mosaicked_count > 0 {
+            format!(
+                "多片段 {fmt_label} 导出完成（仅局部打码 {mosaicked_count} 段，未打码段 100% 零重编码）！"
+            )
+        } else if normalized_count == 0 {
             format!("多片段无损 {fmt_label} 导出完成（零重编码）！")
         } else {
             format!("多片段 {fmt_label} 导出完成（已硬件对齐 {normalized_count} 个异构片段）！")
@@ -1909,12 +2052,15 @@ impl ExportManager {
         Ok(req.output_path.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_lossless_sibling_clip(
         &self,
         ffmpeg: &Path,
         clip: &ExportVideoClip,
+        primary_codec: &str,
         duration: f64,
         want_audio: bool,
+        temp_fmt: &str,
         out_path: &Path,
     ) -> Result<(), String> {
         let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
@@ -1923,6 +2069,13 @@ impl ExportManager {
         }
         args.extend(["-t".into(), format!("{:.6}", duration), "-i".into(), clip.file_path.clone()]);
         args.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
+        if temp_fmt == "mpegts" {
+            if primary_codec.contains("hevc") || primary_codec.contains("265") {
+                args.extend(["-bsf:v".into(), "hevc_mp4toannexb".into()]);
+            } else if primary_codec.contains("h264") || primary_codec.contains("avc") {
+                args.extend(["-bsf:v".into(), "h264_mp4toannexb".into()]);
+            }
+        }
         if want_audio {
             if clip.has_audio {
                 args.extend([
@@ -1957,7 +2110,7 @@ impl ExportManager {
         } else {
             args.push("-an".into());
         }
-        args.push(out_path.to_string_lossy().to_string());
+        args.extend(["-f".into(), temp_fmt.into(), out_path.to_string_lossy().to_string()]);
         self.run_temp_ffmpeg(ffmpeg, &args, "切分无损片段").await
     }
 
@@ -1970,6 +2123,7 @@ impl ExportManager {
         clip: &ExportVideoClip,
         duration: f64,
         want_audio: bool,
+        temp_fmt: &str,
         out_path: &Path,
     ) -> Result<(), String> {
         let target_codec = primary
@@ -2036,11 +2190,14 @@ impl ExportManager {
                     args.extend(["-c:v".into(), hw.into(), "-q:v".into(), "68".into()]);
                     if hw == "hevc_videotoolbox" {
                         args.extend([
-                            "-tag:v".into(),
-                            "hvc1".into(),
+                            "-profile:v".into(),
+                            if is_10bit { "main10" } else { "main" }.into(),
                             "-pix_fmt".into(),
                             if is_10bit { "p010le" } else { "nv12" }.into(),
                         ]);
+                        if temp_fmt != "matroska" && temp_fmt != "mpegts" {
+                            args.extend(["-tag:v".into(), "hvc1".into()]);
+                        }
                     } else {
                         args.extend(["-pix_fmt".into(), "nv12".into()]);
                     }
@@ -2092,7 +2249,7 @@ impl ExportManager {
             } else {
                 args.push("-an".into());
             }
-            args.push(out_path.to_string_lossy().to_string());
+            args.extend(["-f".into(), temp_fmt.into(), out_path.to_string_lossy().to_string()]);
             args
         };
 
@@ -3020,6 +3177,27 @@ pub(crate) async fn build_mosaic_concat_manifest(
                     mosaic_done
                 ));
                 temp_files.push(clip_path.clone());
+                let clip_pct_base = if mosaic_total > 0 {
+                    ((mosaic_done - 1) as f64 / mosaic_total as f64) * 18.0
+                } else {
+                    0.0
+                };
+                let clip_pct_span = if mosaic_total > 0 {
+                    18.0 / mosaic_total as f64
+                } else {
+                    18.0
+                };
+                let reporter = crate::mosaic_render::MosaicProgressReporter {
+                    app: app.clone(),
+                    output_path: req.output_path.clone(),
+                    expected_duration,
+                    pct_base: clip_pct_base,
+                    pct_span: clip_pct_span,
+                    message: format!(
+                        "进阶导出：正在渲染动态打码片段 ({mosaic_done}/{mosaic_total})..."
+                    ),
+                    started: std::time::Instant::now(),
+                };
                 crate::mosaic_render::encode_mosaic_clip(
                     ffmpeg,
                     req,
@@ -3031,6 +3209,7 @@ pub(crate) async fn build_mosaic_concat_manifest(
                     &clip_path,
                     active_pid,
                     cancelled,
+                    Some(&reporter),
                 )
                 .await?;
                 let escaped_clip = escape_ffconcat_path(&clip_path.to_string_lossy());
@@ -3559,6 +3738,40 @@ pub(crate) fn push_audio_timeline_filter(
     out_label
 }
 
+/// Extracts enabled mosaic tracks overlapping a clip's unified timeline span `[tl_start, tl_end]`
+/// and shifts their timestamps cleanly into that clip's local source time (`t - tl_start + clip_source_start`).
+pub fn slice_mosaics_for_clip(
+    tracks: &[crate::mosaic::MosaicTrack],
+    tl_start: f64,
+    tl_end: f64,
+    clip_source_start: f64,
+) -> Vec<crate::mosaic::MosaicTrack> {
+    let shift = clip_source_start - tl_start;
+    let mut out = Vec::new();
+    for tr in tracks {
+        if !tr.enabled || tr.keyframes.is_empty() {
+            continue;
+        }
+        if tr.end_time <= tl_start + 0.01 || tr.start_time >= tl_end - 0.01 {
+            continue;
+        }
+        let mut local = tr.clone();
+        local.start_time = (tr.start_time.max(tl_start) + shift).max(clip_source_start);
+        local.end_time = (tr.end_time.min(tl_end) + shift).max(local.start_time + 0.02);
+        local.keyframes = tr
+            .keyframes
+            .iter()
+            .map(|kf| {
+                let mut lkf = kf.clone();
+                lkf.time = kf.time + shift;
+                lkf
+            })
+            .collect();
+        out.push(local);
+    }
+    out
+}
+
 /// Merge adjacent contiguous clips from the exact same source file so un-deleted razor splits
 /// collapse cleanly into a single zero-reencode stream-copy span.
 pub fn merge_contiguous_video_clips(clips: &[ExportVideoClip]) -> Vec<ExportVideoClip> {
@@ -3950,6 +4163,62 @@ mod tests {
 
         assert!(clips_stream_compatible(&base, &same_spec_b));
         assert!(!clips_stream_compatible(&base, &diff_spec_c));
+    }
+
+    #[test]
+    fn test_slice_mosaics_for_clip_maps_only_overlapping_clip_to_local_time() {
+        let track = crate::mosaic::MosaicTrack {
+            id: "m1".into(),
+            name: "mask1".into(),
+            class_label: None,
+            enabled: true,
+            style: "pixelate".into(),
+            shape: "contour".into(),
+            intensity: 45.0,
+            feather: 15.0,
+            padding: 0.0,
+            solid_color: "#000000".into(),
+            start_time: 1610.0,
+            end_time: 1641.0,
+            keyframes: vec![
+                crate::mosaic::MosaicKeyframe {
+                    time: 1610.5,
+                    x: 0.2,
+                    y: 0.3,
+                    w: 0.4,
+                    h: 0.3,
+                    confidence: 1.0,
+                    is_manual: false,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
+                },
+                crate::mosaic::MosaicKeyframe {
+                    time: 1640.5,
+                    x: 0.25,
+                    y: 0.32,
+                    w: 0.4,
+                    h: 0.3,
+                    confidence: 1.0,
+                    is_manual: false,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
+                },
+            ],
+        };
+
+        // Clip 1: [0..1610s] -> zero overlap -> stays 100% lossless -c:v copy!
+        let c1 = slice_mosaics_for_clip(&[track.clone()], 0.0, 1610.0, 0.0);
+        assert!(c1.is_empty());
+
+        // Clip 2: [1610..1641s] (with clip.source_start = 2.0) -> shifted cleanly into [2.0..33.0]
+        let c2 = slice_mosaics_for_clip(&[track], 1610.0, 1641.0, 2.0);
+        assert_eq!(c2.len(), 1);
+        assert!((c2[0].start_time - 2.0).abs() < 1e-6);
+        assert!((c2[0].end_time - 33.0).abs() < 1e-6);
+        assert!((c2[0].keyframes[0].time - 2.5).abs() < 1e-6);
+        assert!((c2[0].keyframes[1].time - 32.5).abs() < 1e-6);
     }
 }
 
