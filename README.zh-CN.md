@@ -2,13 +2,14 @@
 
 <img src="src-tauri/icons/app-icon.png" width="84" alt="HDRCut logo" />
 
-# HDRCut
+# HDRCut 2.0
 
-**轻量、流畅、极速的无损 SDR / HDR 视频剪辑工作站。**
+**轻量、流畅、极速的无损 SDR / HDR 视频剪辑与本地 AI 智能动态打码工作站。**
 
-告别笨重与漫长转码 —— 同时支持日常 **SDR** 与 100GB+ 4K **HDR** 视频的原生跨平台桌面端工具。
-基于 Rust + Tauri v2、原生内嵌 `libmpv` 硬解引擎与 `FFmpeg` 构建，秒开流畅预览、极速智能帧精确剪辑
-（Smart Cut）、多音轨无损混音、多字幕管理偏移、中英文双语、多标签页独立工作区与应用内全自动更新一步到位。
+告别笨重与漫长转码 —— 同时面向日常 **SDR** 与 100GB+ 4K **HDR** 视频的原生跨平台桌面端工具。
+基于 Rust + Tauri v2、原生内嵌 `libmpv` 硬解引擎、`FFmpeg` 与纯 Rust 本地 AI 推理引擎（`tract-onnx`）构建，
+集 **AI 物体识别与移动目标动态跟随打码**、**真 GPU 60fps 实时高斯模糊/像素马赛克预览**、**极速帧精确无损剪辑**、
+**多轨波形音轨时间轴与实时混音**、**多字幕工作站**、**进阶转码导出**、**`.hdrcut` 项目管理** 与 **应用内全自动更新** 于一体。
 
 [![Release](https://img.shields.io/github/v/release/xzajyjs/HDRCut?label=release&color=06b6d4)](https://github.com/xzajyjs/HDRCut/releases)
 [![License](https://img.shields.io/github/license/xzajyjs/HDRCut?color=06b6d4)](LICENSE)
@@ -18,34 +19,44 @@
 
 [English](README.md) · **简体中文**
 
-[快速开始](#快速开始) · [界面预览](#界面预览) · [工作原理](#工作原理) · [快捷键](#快捷键一览) · [本地开发](#本地开发与构建) · [更新日志](CHANGELOG.md)
+[2.0 重磅新特性：智能动态打码](#hdrcut-20-重磅新特性--本地-ai-智能动态打码) · [快速开始](#快速开始) · [界面预览](#界面预览) · [工作原理](#工作原理) · [快捷键](#快捷键一览) · [本地开发](#本地开发与构建) · [更新日志](CHANGELOG.md)
 
 </div>
 
 ---
 
-HDRCut 是一款主打 **轻量、流畅、极速** 的桌面端视频无损剪辑与音轨/字幕工作站，同时面向日常
-**SDR** 片段与超大容量 **4K HDR（HDR10 / HLG / Dolby Vision）** 视频（MKV / MP4 / MOV）。
-采用原生 Rust + Tauri v2 架构、无 Electron 臃肿开销，百 GB 大文件秒级索引、60fps 丝滑硬解拖动，
-单遍流拷贝接近磁盘读写极限速度极速成片。
+## HDRCut 2.0 重磅新特性 —— 本地 AI 智能动态打码
 
-- **极致轻量，启动秒开**：原生 Rust 核心 + 系统 WebView + Canvas 2D 硬件时间轴，内存占用低、体积轻巧，多标签页同时处理多部 4K 视频依然轻盈。
-- **丝滑流畅的 SDR / HDR 原生硬解预览**：同时完美支持常规 8-bit SDR 与 10-bit HDR10 / HLG /
-  Dolby Vision —— macOS Apple Silicon 采用内嵌 `libmpv` + 64-bit float `CAOpenGLLayer`
-  EDR 直通渲染；Windows x64 采用原生子窗口 `HWND` + D3D11 `gpu-next` 硬件加速，无需生成代理，拖动秒出画面。
-- **极速 Smart Cut 与绝对零重编码直出**：支持任意帧精确切点，仅对非关键帧切点处 1 个极短边界 GOP
-  局部匹配编码，其余 99%+ 画面以 `-c:v copy` 磁盘级极速单遍直出；也可一键切换「仅关键帧 · 0 重编码」模式。
-- **Final Cut Pro 风格时间轴浏览预览（Skimming）**：一键开启（快捷键 `S`），鼠标划过时间轴即以橙色浏览线实时预览对应画面，同时保持青色主播放头不动；支持批量文本导入时间段与 `时:分:秒:帧` 分段跳转。
-- **全功能音轨与字幕工作站**：支持实时切换试听、UTF-8 中文重命名、单个/批量删除与无损提取、多轨无损 **FLAC** / PCM / ALAC / AAC 混音、外挂音轨/字幕导入（完整保留名称与语言代码）以及外挂字幕时间偏移同步。
-- **多标签页、中英双语与应用内自动更新**：独立标签页工作区（`⌘T` / `⌘W` / `⌘1`–`⌘9`）、首次启动及顶栏一键切换中英文、内置 GitHub 全自动更新。
+全本地离线运行，无需上传云端、无臃肿 C++ 运行库负担，几秒钟完成移动人物、人脸、车辆、车牌或 Logo 的精准动态跟随遮挡：
+
+- **一键 AI 物体识别点选 + 任意区域手动框选**：在任意帧点击 **「AI 识别物体」** 即可自动识别画面中的人物、汽车、卡车、手机等 80 类常见目标，点击即可锁定；也可使用 **「手动框选」** 自由拉框遮挡人脸、车牌、Logo 等局部区域，支持 8 方向微调手柄与实时预览。
+- **5 档本地 AI 模型自由选择、切换与删除（从极速到极致高精）**：内置完整 **「模型管理」**，按需下载（内置多镜像自动回退 + 本地 `.onnx` 离线导入）、秒级切换或随时删除释放空间：
+  - **极速轻量 (`YOLO11n`, ~10 MB)** · **均衡推荐 (`YOLO11s`, ~36 MB)** · **精准进阶 (`YOLO11m`, ~77 MB)** · **高精专业 (`YOLO11l`, ~97 MB)** · **极致旗舰 (`YOLO11x`, ~218 MB)**（共享 ~0.7 MB `VitTrack` 极速视觉核心）。
+  - 均衡至旗舰档位自动启用 **VitTrack + 周期性 YOLO 外观 Re-ID 融合重锁**，兼顾大幅度奔跑/缩放跟拍稳定性与严格防跳框保护。
+- **双向 / 单向自动追踪直至离画 + 镜头切换自动停止**：支持 **「双向追踪（向前追溯入画 + 向后追至离画）」** 与 **「仅向后追踪」**，物体完全离开画面或发生镜头切换时自动终止，支持单帧位置微调、**「从此帧向后重追」** 以及每条打码块行内自定义重命名。
+- **真 GPU 60fps 实时高斯模糊与像素马赛克预览**：提供 **像素马赛克 / 高斯模糊 / 纯色遮挡**、**矩形 / 椭圆** 遮罩与 **强度、边缘羽化、边距扩展、自定义颜色** 调节。macOS Apple Silicon 内置 OpenGL 3.2 Core 双通道可分离 2D 高斯模糊与像素化 GPU 后处理（保留 `GL_RGBA16F` 浮点 HDR 直通），直接对真实视频像素实时渲染，所见即所得。
+- **智能局部 10-bit HDR 保真重编码导出**：给 30 分钟的 4K HDR 大片加一段 15 秒的动态打码？HDRCut **仅对包含打码的关键帧 GOP 片段执行 8-bit SDR / 10-bit HDR（`yuv420p10le` 完整保留 PQ / HLG / BT.2020 元数据）局部打码重编码**，其余 99% 未打码画面继续保持 **100% `-c:v copy` 零重编码极速拼接**！
+
+---
+
+## 核心功能亮点
+
+HDRCut 同时面向日常 **SDR** 片段与超大容量 **4K HDR（HDR10 / HLG / Dolby Vision）** 视频，全面兼容 **8 种主流封装格式（`MP4 / MKV / MOV / WebM / AVI / TS / FLV / M4V`）**。原生 Rust + Tauri v2 架构、零 Electron 臃肿，百 GB 大文件秒级打开、60fps 丝滑硬解拖动。
+
+- **极致轻量，启动秒开**：原生 Rust 后端 + 纯 Rust ONNX 推理（`tract-onnx`）+ 系统 WebView + Canvas 2D 多轨时间轴，自包含成品包仅约 35 MB，多标签页同时剪辑多部 4K 视频依然轻盈。
+- **丝滑流畅的 SDR / HDR 原生硬解预览**：macOS Apple Silicon 采用内嵌 `libmpv` + 64-bit float `CAOpenGLLayer` EDR 直通渲染；Windows x64 采用原生子窗口 `HWND` + D3D11 `gpu-next` 硬件加速，无需生成代理。
+- **帧精确无损剪辑 & 统一无损 / 进阶转码导出**：默认无损直出模式仅对非关键帧切点处极短 GOP 局部编码，99%+ 主体绝对零重编码；同时内置 **进阶导出**（H.264 / HEVC / AV1 / VP9 / ProRes 硬件加速转码、分辨率/帧率缩放、HDR 转 SDR 色调映射、目标文件大小二遍精准控码）。
+- **多轨交互式音轨时间轴与实时混音**：每条音轨均实时绘制真实 FFmpeg 波形，支持时间轴直接拖拽偏移、首尾边缘独立裁剪、单轨独立剪辑区间与独立音量增益（`-24dB`～`+12dB`）、播放中实时切换试听、内封+外挂音轨自由无损 **FLAC** / PCM / AAC 混音。
+- **全功能字幕工作站与格式能力自适应**：实时切换字幕预览、UTF-8 中文重命名、外挂 `.srt`/`.ass`/`.vtt`/`.sup` 导入、单个/批量提取、时间偏移同步；导入不支持字幕或音轨编辑的格式时自动灰置提示。
+- **专业工作流细节打磨**：Final Cut Pro 风格悬停 **浏览预览（Skimming）**、可拖拽调整且自动记忆的分区布局、多标签页独立会话（`⌘T` / `⌘W` / `⌘1`–`⌘9`）、`.hdrcut` 项目保存与缺失素材重连、全局撤销/重做、未保存关闭提醒、中英双语切换与内置 GitHub 全自动更新。
 
 ---
 
 ## 界面预览
 
-| HDR10 智能剪辑与时间轴浏览预览 | 多标签页与音轨管理工作区 |
+| HDR10 帧精确剪辑与时间轴浏览预览 | 多标签页与音轨管理工作区 |
 | :---: | :---: |
-| ![HDR10 智能剪辑与时间轴浏览预览](docs/screenshots/smart-cut-skimming.jpg) | ![多标签页与音轨管理工作区](docs/screenshots/audio-tracks.jpg) |
+| ![HDR10 帧精确剪辑与时间轴浏览预览](docs/screenshots/smart-cut-skimming.jpg) | ![多标签页与音轨管理工作区](docs/screenshots/audio-tracks.jpg) |
 
 | 多字幕实时预览与批量导出 | PotPlayer 风格媒体详细属性面板 |
 | :---: | :---: |
@@ -55,7 +66,7 @@ HDRCut 是一款主打 **轻量、流畅、极速** 的桌面端视频无损剪�
 
 ## 快速开始
 
-前往 **[GitHub Releases](https://github.com/xzajyjs/HDRCut/releases)** 下载对应平台的自包含成品包（均已内置 `libmpv`、`ffmpeg` 与 `ffprobe`，无需额外安装依赖）：
+前往 **[GitHub Releases](https://github.com/xzajyjs/HDRCut/releases)** 下载对应平台的自包含成品包（均已内置 `libmpv`、`ffmpeg` 与 `ffprobe`，AI 识别追踪模型可在应用内按需下载）：
 
 - **macOS（Apple Silicon `arm64`）**：`HDRCut-<version>-macos-arm64.dmg`
   - 打开镜像将 `HDRCut.app` 拖入「应用程序（Applications）」。
@@ -70,33 +81,30 @@ HDRCut 是一款主打 **轻量、流畅、极速** 的桌面端视频无损剪�
 
 ## 工作原理
 
-### 极速关键帧索引与 Smart Cut 单遍流水线
+### 本地 AI 动态追踪 + 智能局部 HDR GOP 拼接流水线
 
-为了避免在 100GB+ 文件上长时间等待，HDRCut 先通过纯 Rust 64 位解析器直接读取 MKV EBML
-`Cues` 或 MP4 `stss`/`stts` 表秒级获取全部关键帧；导出时 Smart Cut 仅对边界极短 GOP
-做参数匹配重编码，主体片段全程零拷贝直出：
+为了在 100GB+ 视频上依然保持极速体验，HDRCut 通过纯 Rust 64 位解析器秒级读取 MKV EBML `Cues` / MP4 `stss` 关键帧表，在本地使用 `tract-onnx` 完成物体检测与追踪，导出时 **仅对非关键帧切点边界与含打码的 GOP 片段做 10-bit HDR 局部重编码**，主体画面全程零拷贝直出：
 
 ```mermaid
 flowchart LR
-  SRC["100GB+ 源视频<br/>MKV / MP4 / MOV"] --> IDX["纯 Rust 极速关键帧索引<br/>EBML Cues / MP4 stss"]
-  IDX --> PLAN["Smart Cut 切点规划"]
-  PLAN --> HEAD["首部边界 GOP<br/>HDR 参数匹配局部编码"]
-  PLAN --> BODY["99%+ 主体视频流<br/>绝对零重编码 (-c:v copy)"]
-  PLAN --> TAIL["尾部边界 GOP<br/>HDR 参数匹配局部编码"]
-  HEAD --> MUX["FFmpeg 单遍封装<br/>MKV / MP4"]
+  SRC["100GB+ 源视频<br/>MKV / MP4 / MOV / ..."] --> IDX["纯 Rust 极速关键帧索引<br/>EBML Cues / MP4 stss"]
+  SRC --> AI["纯 Rust 本地 AI 引擎<br/>YOLO11（5 档）+ VitTrack Re-ID"]
+  AI --> PLAN["帧精确切点 & 局部打码规划"]
+  IDX --> PLAN
+  PLAN --> BOUND["切点边界 GOP<br/>HDR 参数匹配局部编码"]
+  PLAN --> MOS["含打码 GOP 片段<br/>10-bit YUV 像素化 / 高斯模糊 / 纯色"]
+  PLAN --> BODY["其余主体视频流<br/>绝对零重编码 (-c:v copy)"]
+  BOUND --> MUX["FFmpeg 单遍封装<br/>无损直出 / 进阶转码"]
+  MOS --> MUX
   BODY --> MUX
-  TAIL --> MUX
-  AUD["音轨筛选与无损混音<br/>FLAC / PCM / 直出"] --> MUX
+  AUD["多轨音轨与无损混音<br/>音量 / 偏移 / 裁剪 / FLAC"] --> MUX
   SUB["内封与外挂字幕<br/>-itsoffset 偏移同步"] --> MUX
-  MUX --> OUT["无损成片导出<br/>源文件名-edit.mkv / .mp4"]
+  MUX --> OUT["成品导出<br/>源文件名-edit.mkv / .mp4"]
 ```
 
-- **严格时间基对齐**：边界重编码片段自动匹配源容器时间基（MKV `1/1000`、MP4/MOV 精确
-  `video_track_timescale`）及像素格式、色域、传递特性（`smpte2084` / `arib-std-b67`）与 HDR
-  母带元数据，拼接无跳帧无花屏。
-- **不产生百 GB 临时文件**：主体视频片段通过 FFmpeg `ffconcat` 指令直接按区间单遍流拷贝。
-- **跨封装智能兼容**：自动保留 UTF-8 中文轨道名，跨 MKV/MP4 导出时自动处理 `mov_text` ↔ `srt`
-  字幕转换，并对外挂字幕施加 `-itsoffset` 确保导出与预览完全一致。
+- **严格时间基与 HDR 元数据对齐**：局部编码的切点与打码片段自动匹配源容器时间基（MKV `1/1000`、MP4/MOV 精确 `video_track_timescale`）及像素格式（`yuv420p` / `yuv420p10le`）、色域、传递特性（`smpte2084` / `arib-std-b67`）与 HDR 母带元数据。
+- **不产生百 GB 临时文件**：未改动主体视频通过 FFmpeg `ffconcat` 指令直接按区间单遍流拷贝。
+- **100% 本地离线隐私安全**：全部检测与追踪推理均在本地 Rust 进程内完成，视频画面绝不上传云端。
 
 ---
 
@@ -104,14 +112,16 @@ flowchart LR
 
 | 快捷键 | 功能 |
 | --- | --- |
-| `Space` | 播放 / 暂停 |
+| `Space` | 播放 / 暂停（浏览预览开启时自动定位至鼠标处播放/暂停） |
 | `←` / `→` | 后退 / 前进 5 秒 |
 | `Shift + ←` / `Shift + →` | 跳转至上一个 / 下一个关键帧 |
 | `,` / `.` | 上一帧 / 下一帧步进 |
-| `I` / `O` | 设置入点 / 出点（浏览预览开启时直接标记当前屏幕浏览帧） |
+| `I` / `O` | 设置入点 / 出点（浏览预览开启时直接标记当前浏览帧） |
 | `S` | 开启 / 关闭 Final Cut Pro 风格时间轴「浏览预览（Skimming）」 |
-| `⌘T` / `Ctrl+T` | 新建标签页 |
-| `⌘W` / `Ctrl+W` | 关闭当前标签页 |
+| `⌘E` / `Ctrl+E` | 打开统一导出弹窗 |
+| `⌘S` / `⌘⇧S` / `⌘⇧O` | 保存 / 另存为 / 打开 `.hdrcut` 项目 |
+| `⌘Z` / `⌘⇧Z` | 撤销 / 重做 |
+| `⌘T` / `⌘W` | 新建标签页 / 关闭当前标签页 |
 | `⌘1` ～ `⌘9` / `Ctrl+1` ～ `Ctrl+9` | 快速切换至第 1～9 个（或最后一个）标签页 |
 | `⌘⇧[` / `⌘⇧]` 或 `Ctrl+Tab` | 切换上一个 / 下一个标签页 |
 | `⌘O` / `Ctrl+O` | 导入视频文件 |
@@ -156,3 +166,4 @@ pnpm build:win
 
 - HDRCut 源代码采用 **[MIT License](LICENSE)** 许可协议。
 - 发行包内置的运行时二进制依赖分别遵循其各自开源协议：**[FFmpeg](https://ffmpeg.org/legal.html)**（LGPL / GPL）与 **[libmpv](https://github.com/mpv-player/mpv/blob/master/Copyright)**（LGPL / GPL）。
+- 可选按需下载的本地 AI 模型（YOLO11 与 OpenCV Zoo VitTrack）保存于用户本地缓存目录，遵循各自上游模型许可协议。
