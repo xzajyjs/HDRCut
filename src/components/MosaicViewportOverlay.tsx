@@ -3,10 +3,14 @@ import {
   Check,
   Crosshair,
   Loader2,
+  MousePointerClick,
   Play,
   RefreshCw,
+  RotateCcw,
   ScanSearch,
+  Search,
   SquareDashedMousePointer,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -15,10 +19,12 @@ import type {
   MosaicShape,
   MosaicStyle,
   NormalizedBox,
+  PromptPoint,
+  SegmentPreviewResult,
 } from '../types/media';
 import { useI18n } from '../i18n';
 
-export type MosaicOverlayMode = 'detect' | 'draw' | 'adjust';
+export type MosaicOverlayMode = 'click' | 'text' | 'detect' | 'draw' | 'adjust';
 
 export interface MosaicPreviewStyle {
   style: MosaicStyle;
@@ -37,8 +43,19 @@ interface MosaicViewportOverlayProps {
   isTracking: boolean;
   trackingMessage?: string;
   initialBox: NormalizedBox | null;
+  initialTextQuery?: string;
+  sam2Ready?: boolean;
   previewStyle: MosaicPreviewStyle;
-  onStartTrack: (box: NormalizedBox, pickedObject: DetectedObject | null) => void;
+  onSam2Segment?: (
+    points: PromptPoint[],
+    boxOpt: NormalizedBox | null
+  ) => Promise<SegmentPreviewResult | null>;
+  onRunTextSearch?: (query: string) => void;
+  onStartTrack: (
+    box: NormalizedBox,
+    pickedObject: DetectedObject | null,
+    promptPoints?: PromptPoint[]
+  ) => void;
   onSaveAnchorOnly?: (box: NormalizedBox) => void;
   onRetrackForward?: (box: NormalizedBox) => void;
   onCancelTracking: () => void;
@@ -72,6 +89,42 @@ function expandBox(b: NormalizedBox, paddingPct: number): NormalizedBox {
   };
 }
 
+/** Decode LSB-first base64 bitpacked mask (`w × h`) into an offscreen HTMLCanvasElement alpha mask. */
+function decodeMaskToCanvas(
+  bitsB64: string,
+  mw: number,
+  mh: number,
+  tintRgba?: [number, number, number, number]
+): HTMLCanvasElement | null {
+  try {
+    const bin = atob(bitsB64);
+    const total = mw * mh;
+    if (bin.length < Math.ceil(total / 8)) return null;
+    const c = document.createElement('canvas');
+    c.width = mw;
+    c.height = mh;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    const imgData = ctx.createImageData(mw, mh);
+    const data = imgData.data;
+    const [r, g, b, a] = tintRgba ?? [255, 255, 255, 255];
+    for (let i = 0; i < total; i++) {
+      const byte = bin.charCodeAt(i >> 3);
+      if ((byte & (1 << (i & 7))) !== 0) {
+        const p = i * 4;
+        data[p] = r;
+        data[p + 1] = g;
+        data[p + 2] = b;
+        data[p + 3] = a;
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return c;
+  } catch {
+    return null;
+  }
+}
+
 export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
   mode,
   frame,
@@ -80,7 +133,11 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
   isTracking,
   trackingMessage,
   initialBox,
+  initialTextQuery = '',
+  sam2Ready = false,
   previewStyle,
+  onSam2Segment,
+  onRunTextSearch,
   onStartTrack,
   onSaveAnchorOnly,
   onRetrackForward,
@@ -99,10 +156,22 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
   const [drag, setDrag] = useState<DragAction | null>(null);
   const [stageSize, setStageSize] = useState({ w: 800, h: 450 });
 
+  // SAM 2.1 Click-to-Segment interactive state
+  const [promptPoints, setPromptPoints] = useState<PromptPoint[]>([]);
+  const [segPreview, setSegPreview] = useState<SegmentPreviewResult | null>(null);
+  const [isSegmenting, setIsSegmenting] = useState(false);
+  const [localTextQuery, setLocalTextQuery] = useState(initialTextQuery);
+
   useEffect(() => {
     setBox(initialBox);
     setPickedObj(null);
+    setPromptPoints([]);
+    setSegPreview(null);
   }, [initialBox, mode]);
+
+  useEffect(() => {
+    setLocalTextQuery(initialTextQuery);
+  }, [initialTextQuery]);
 
   // Load captured frame image into memory
   useEffect(() => {
@@ -143,7 +212,22 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
     };
   }, [frame.width, frame.height, stageSize.w, stageSize.h]);
 
-  // Render crisp frame + REAL WYSIWYG mosaic preview (pixelate / blur / solid + ellipse / feather) onto Canvas
+  const maskCanvas = useMemo(() => {
+    if (!segPreview?.maskBits) return null;
+    return decodeMaskToCanvas(segPreview.maskBits, segPreview.maskW, segPreview.maskH);
+  }, [segPreview]);
+
+  const maskTintCanvas = useMemo(() => {
+    if (!segPreview?.maskBits) return null;
+    return decodeMaskToCanvas(
+      segPreview.maskBits,
+      segPreview.maskW,
+      segPreview.maskH,
+      [34, 211, 238, 105]
+    );
+  }, [segPreview]);
+
+  // Render crisp frame + REAL WYSIWYG mosaic preview (including pixel-accurate SAM 2.1 silhouette!)
   useEffect(() => {
     const canvas = canvasRef.current;
     const img = imgRef.current;
@@ -172,6 +256,70 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
     const bw = Math.max(4, padded.w * cw);
     const bh = Math.max(4, padded.h * ch);
 
+    // If SAM 2.1 pixel silhouette is available, composite the censored region clipped strictly to the silhouette!
+    if (maskCanvas) {
+      const fx = document.createElement('canvas');
+      fx.width = cw;
+      fx.height = ch;
+      const fctx = fx.getContext('2d');
+      if (fctx) {
+        if (previewStyle.style === 'solid') {
+          fctx.fillStyle = previewStyle.solidColor || '#000000';
+          fctx.fillRect(bx, by, bw, bh);
+        } else if (previewStyle.style === 'blur') {
+          const blurPx = Math.max(
+            6,
+            Math.round(Math.min(cw, ch) * (0.012 + (previewStyle.intensity / 100) * 0.048))
+          );
+          fctx.filter = `blur(${blurPx}px)`;
+          fctx.drawImage(img, 0, 0, cw, ch);
+          fctx.filter = 'none';
+        } else {
+          const block = Math.max(
+            4,
+            Math.round(Math.min(cw, ch) * (0.008 + (previewStyle.intensity / 100) * 0.044))
+          );
+          const sw = Math.max(2, Math.round(bw / block));
+          const sh = Math.max(2, Math.round(bh / block));
+          const off = document.createElement('canvas');
+          off.width = sw;
+          off.height = sh;
+          const octx = off.getContext('2d');
+          if (octx) {
+            octx.imageSmoothingEnabled = true;
+            octx.drawImage(
+              img,
+              padded.x * img.naturalWidth,
+              padded.y * img.naturalHeight,
+              padded.w * img.naturalWidth,
+              padded.h * img.naturalHeight,
+              0,
+              0,
+              sw,
+              sh
+            );
+            fctx.imageSmoothingEnabled = false;
+            fctx.drawImage(off, 0, 0, sw, sh, bx, by, bw, bh);
+            fctx.imageSmoothingEnabled = true;
+          }
+        }
+        // Clip effect canvas by the SAM 2.1 silhouette mask
+        fctx.globalCompositeOperation = 'destination-in';
+        fctx.imageSmoothingEnabled = true;
+        fctx.drawImage(maskCanvas, bx, by, bw, bh);
+        ctx.drawImage(fx, 0, 0);
+
+        // Draw subtle cyan silhouette tint overlay so user clearly sees exact SAM 2.1 contour
+        if (maskTintCanvas) {
+          ctx.save();
+          ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(maskTintCanvas, bx, by, bw, bh);
+          ctx.restore();
+        }
+      }
+      return;
+    }
+
     ctx.save();
     ctx.beginPath();
     if (previewStyle.shape === 'ellipse') {
@@ -181,9 +329,7 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
     }
     ctx.clip();
 
-    const featherPx = Math.round(
-      (previewStyle.feather / 100) * Math.min(bw, bh) * 0.16
-    );
+    const featherPx = Math.round((previewStyle.feather / 100) * Math.min(bw, bh) * 0.16);
     if (featherPx > 0) {
       ctx.filter = `blur(${Math.min(18, featherPx)}px)`;
     }
@@ -199,7 +345,6 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
       ctx.filter = `blur(${blurPx}px)`;
       ctx.drawImage(img, 0, 0, cw, ch);
     } else {
-      // True pixelation via downscale-upscale with imageSmoothingEnabled = false
       const block = Math.max(
         4,
         Math.round(Math.min(cw, ch) * (0.008 + (previewStyle.intensity / 100) * 0.044))
@@ -228,9 +373,8 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
       }
     }
     ctx.restore();
-  }, [imgLoaded, videoRect.width, videoRect.height, box, previewStyle]);
+  }, [imgLoaded, videoRect.width, videoRect.height, box, previewStyle, maskCanvas, maskTintCanvas]);
 
-  // Convert pointer event into normalized [0..1] coordinates inside the fitted video frame
   const toNorm = useCallback(
     (clientX: number, clientY: number): { nx: number; ny: number } => {
       const el = stageRef.current;
@@ -246,7 +390,25 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
     [videoRect]
   );
 
-  // Global pointer drag handling
+  // Trigger SAM 2.1 segmentation on point click or box pick
+  const triggerSam2Segment = useCallback(
+    async (pts: PromptPoint[], boxOpt: NormalizedBox | null) => {
+      if (!onSam2Segment) return;
+      setIsSegmenting(true);
+      try {
+        const res = await onSam2Segment(pts, boxOpt);
+        if (res) {
+          setSegPreview(res);
+          setBox(res.box);
+        }
+      } finally {
+        setIsSegmenting(false);
+      }
+    },
+    [onSam2Segment]
+  );
+
+  // Global pointer drag handling (for draw/detect/text/adjust box edits)
   useEffect(() => {
     if (!drag) return;
     const onMove = (e: PointerEvent) => {
@@ -259,6 +421,7 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
         if (w > 0.008 && h > 0.008) {
           setBox(clampBox({ x, y, w, h }));
           setPickedObj(null);
+          setSegPreview(null);
         }
       } else if (drag.kind === 'move') {
         const dx = nx - drag.startX;
@@ -271,6 +434,7 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
             h: drag.orig.h,
           })
         );
+        setSegPreview(null);
       } else if (drag.kind === 'resize') {
         const dx = nx - drag.startX;
         const dy = ny - drag.startY;
@@ -283,6 +447,7 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
         if (drag.handle.includes('n')) y1 = Math.min(y2 - 0.02, Math.max(0, y1 + dy));
         if (drag.handle.includes('s')) y2 = Math.max(y1 + 0.02, Math.min(1, y2 + dy));
         setBox(clampBox({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 }));
+        setSegPreview(null);
       }
     };
     const onUp = () => setDrag(null);
@@ -295,7 +460,12 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
   }, [drag, toNorm]);
 
   const hintText = useMemo(() => {
-    if (isDetecting) return t('mosaic.detecting');
+    if (isSegmenting) return t('mosaic.segmenting');
+    if (isDetecting) return mode === 'text' ? t('mosaic.searchingText') : t('mosaic.detecting');
+    if (mode === 'click') return t('mosaic.clickOverlayHint');
+    if (mode === 'text') {
+      return detectedObjects.length > 0 ? t('mosaic.textOverlayHint') : t('mosaic.textOverlayEmpty');
+    }
     if (mode === 'detect') {
       return detectedObjects.length > 0
         ? t('mosaic.overlayDetectHint')
@@ -303,7 +473,7 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
     }
     if (mode === 'adjust') return t('mosaic.overlayAdjustHint');
     return t('mosaic.overlayDrawHint');
-  }, [isDetecting, mode, detectedObjects.length, t]);
+  }, [isSegmenting, isDetecting, mode, detectedObjects.length, t]);
 
   const handles = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const;
   const handlePosStyle = (h: (typeof handles)[number]): React.CSSProperties => {
@@ -322,22 +492,81 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
     return { top, left, cursor: cursorMap[h] };
   };
 
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isTracking || isSegmenting) return;
+    if (mode === 'click') {
+      if (e.button !== 0 && e.button !== 2) return;
+      e.preventDefault();
+      const { nx, ny } = toNorm(e.clientX, e.clientY);
+      const label = e.button === 2 ? 0 : 1;
+      const nextPts = [...promptPoints, { x: nx, y: ny, label }];
+      setPromptPoints(nextPts);
+      setPickedObj(null);
+      void triggerSam2Segment(nextPts, null);
+      return;
+    }
+    if (e.button !== 0) return;
+    const { nx, ny } = toNorm(e.clientX, e.clientY);
+    setDrag({ kind: 'draw', startX: nx, startY: ny });
+  };
+
   return (
     <div
       className="absolute inset-0 z-30 bg-black flex flex-col select-none"
       onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => {
+        if (mode === 'click') e.preventDefault();
+      }}
     >
-      {/* Top interactive instruction bar */}
-      <div className="shrink-0 h-10 px-3.5 bg-zinc-950/90 border-b border-white/[0.08] flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2 min-w-0">
-          {mode === 'detect' ? (
+      {/* Top interactive instruction & inline text search bar */}
+      <div className="shrink-0 h-11 px-3.5 bg-zinc-950/90 border-b border-white/[0.08] flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          {mode === 'click' ? (
+            <MousePointerClick className="w-4 h-4 text-cyan-400 shrink-0" />
+          ) : mode === 'text' ? (
+            <Search className="w-4 h-4 text-sky-400 shrink-0" />
+          ) : mode === 'detect' ? (
             <ScanSearch className="w-4 h-4 text-cyan-400 shrink-0" />
           ) : mode === 'adjust' ? (
             <Crosshair className="w-4 h-4 text-amber-400 shrink-0" />
           ) : (
             <SquareDashedMousePointer className="w-4 h-4 text-emerald-400 shrink-0" />
           )}
-          <span className="text-[11px] text-zinc-200 truncate">{hintText}</span>
+
+          {mode === 'text' && onRunTextSearch ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!isDetecting && !isTracking && localTextQuery.trim()) {
+                  setBox(null);
+                  setPickedObj(null);
+                  setSegPreview(null);
+                  onRunTextSearch(localTextQuery.trim());
+                }
+              }}
+              className="flex items-center gap-1.5 flex-1 max-w-md"
+            >
+              <input
+                type="text"
+                autoFocus
+                value={localTextQuery}
+                disabled={isDetecting || isTracking}
+                onChange={(e) => setLocalTextQuery(e.target.value)}
+                onKeyDown={(e) => e.stopPropagation()}
+                placeholder={t('mosaic.textSearchPlaceholder')}
+                className="flex-1 min-w-0 h-7 px-2.5 rounded-lg bg-white/[0.07] border border-sky-400/40 focus:border-sky-300 text-xs text-white placeholder:text-zinc-500 outline-none"
+              />
+              <button
+                type="submit"
+                disabled={isDetecting || isTracking || !localTextQuery.trim()}
+                className="h-7 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[11px] font-semibold cursor-pointer disabled:opacity-40 shrink-0"
+              >
+                {t('mosaic.textSearchBtn')}
+              </button>
+            </form>
+          ) : (
+            <span className="text-[11px] text-zinc-200 truncate">{hintText}</span>
+          )}
         </div>
         <button
           type="button"
@@ -354,11 +583,7 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
       <div
         ref={stageRef}
         className="relative flex-1 overflow-hidden bg-black cursor-crosshair"
-        onPointerDown={(e) => {
-          if (e.button !== 0 || isTracking) return;
-          const { nx, ny } = toNorm(e.clientX, e.clientY);
-          setDrag({ kind: 'draw', startX: nx, startY: ny });
-        }}
+        onPointerDown={handleStagePointerDown}
       >
         <div
           style={{
@@ -369,13 +594,10 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
             height: videoRect.height,
           }}
         >
-          <canvas
-            ref={canvasRef}
-            className="w-full h-full block pointer-events-none"
-          />
+          <canvas ref={canvasRef} className="w-full h-full block pointer-events-none" />
 
-          {/* AI Detected Object Candidate Boxes */}
-          {mode === 'detect' &&
+          {/* AI / Text-Search Detected Candidate Boxes */}
+          {(mode === 'detect' || mode === 'text') &&
             !isDetecting &&
             detectedObjects.map((obj) => {
               const isPicked = pickedObj?.id === obj.id;
@@ -386,9 +608,14 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
                   key={obj.id}
                   onPointerDown={(e) => {
                     e.stopPropagation();
-                    if (isTracking) return;
+                    if (isTracking || isSegmenting) return;
+                    const nextBox = { x: obj.x, y: obj.y, w: obj.w, h: obj.h };
                     setPickedObj(obj);
-                    setBox({ x: obj.x, y: obj.y, w: obj.w, h: obj.h });
+                    setBox(nextBox);
+                    setPromptPoints([]);
+                    if (sam2Ready && onSam2Segment) {
+                      void triggerSam2Segment([], nextBox);
+                    }
                   }}
                   onMouseEnter={() => setHoveredObjId(obj.id)}
                   onMouseLeave={() => setHoveredObjId(null)}
@@ -398,7 +625,7 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
                     width: `${obj.w * 100}%`,
                     height: `${obj.h * 100}%`,
                   }}
-                  className={`absolute transition-all cursor-pointer ${
+                  className={`absolute transition-colors cursor-pointer ${
                     isPicked
                       ? 'border-2 border-cyan-400 bg-cyan-400/10 shadow-[0_0_20px_rgba(34,211,238,0.45)] z-20'
                       : isHover
@@ -422,8 +649,27 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
               );
             })}
 
-          {/* Active Editable Selection Box with 8 Resize Handles */}
-          {box && (
+          {/* SAM 2.1 Positive (+) / Negative (-) Click Markers */}
+          {mode === 'click' &&
+            promptPoints.map((pt, idx) => (
+              <div
+                key={`pt-${idx}`}
+                style={{
+                  left: `${pt.x * 100}%`,
+                  top: `${pt.y * 100}%`,
+                }}
+                className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 border-white shadow-lg flex items-center justify-center text-[11px] font-bold z-40 ${
+                  pt.label > 0
+                    ? 'bg-emerald-500 text-white'
+                    : 'bg-rose-500 text-white'
+                }`}
+              >
+                {pt.label > 0 ? '+' : '−'}
+              </div>
+            ))}
+
+          {/* Active Editable Selection Box (hidden during pure click mode so silhouette stays clean) */}
+          {box && mode !== 'click' && (
             <div
               onPointerDown={(e) => {
                 e.stopPropagation();
@@ -455,12 +701,18 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
             </div>
           )}
 
-          {/* Detecting Spinner Overlay */}
-          {isDetecting && (
-            <div className="absolute inset-0 z-40 bg-black/45 backdrop-blur-[1px] flex items-center justify-center">
+          {/* Detecting / Segmenting Spinner Overlay */}
+          {(isDetecting || isSegmenting) && (
+            <div className="absolute inset-0 z-40 bg-black/35 backdrop-blur-[1px] flex items-center justify-center pointer-events-none">
               <div className="px-4 py-2.5 rounded-xl bg-zinc-950/90 border border-cyan-400/35 flex items-center gap-2.5 shadow-2xl">
                 <Loader2 className="w-4 h-4 text-cyan-400 animate-spin" />
-                <span className="text-xs font-medium text-cyan-200">{t('mosaic.detecting')}</span>
+                <span className="text-xs font-medium text-cyan-200">
+                  {isSegmenting
+                    ? t('mosaic.segmenting')
+                    : mode === 'text'
+                    ? t('mosaic.searchingText')
+                    : t('mosaic.detecting')}
+                </span>
               </div>
             </div>
           )}
@@ -490,18 +742,59 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
 
       {/* Bottom Action Confirmation Bar */}
       <div className="shrink-0 h-12 px-4 bg-zinc-950/95 border-t border-white/[0.08] flex items-center justify-between gap-3">
-        <div className="text-[11px] text-zinc-400 truncate">
+        <div className="flex items-center gap-2 text-[11px] text-zinc-400 truncate">
+          {mode === 'click' && promptPoints.length > 0 && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={isSegmenting || isTracking}
+                onClick={() => {
+                  const nextPts = promptPoints.slice(0, -1);
+                  setPromptPoints(nextPts);
+                  if (nextPts.length === 0) {
+                    setSegPreview(null);
+                    setBox(null);
+                  } else {
+                    void triggerSam2Segment(nextPts, null);
+                  }
+                }}
+                className="h-7 px-2 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 text-[10px] flex items-center gap-1 cursor-pointer disabled:opacity-40"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>{t('mosaic.clickUndoPoint')}</span>
+              </button>
+              <button
+                type="button"
+                disabled={isSegmenting || isTracking}
+                onClick={() => {
+                  setPromptPoints([]);
+                  setSegPreview(null);
+                  setBox(null);
+                }}
+                className="h-7 px-2 rounded-md bg-white/[0.06] hover:bg-rose-500/20 text-zinc-300 hover:text-rose-200 text-[10px] flex items-center gap-1 cursor-pointer disabled:opacity-40"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>{t('mosaic.clickClearPoints')}</span>
+              </button>
+            </div>
+          )}
           {pickedObj ? (
-            <span className="text-cyan-300 font-medium">
+            <span className="text-cyan-300 font-medium truncate">
               {locale === 'zh' ? pickedObj.labelZh : pickedObj.label} ·{' '}
               {Math.round(pickedObj.confidence * 100)}%
+              {segPreview ? ` · SAM 2.1 IoU ${Math.round(segPreview.iou * 100)}%` : ''}
+            </span>
+          ) : segPreview && box ? (
+            <span className="text-cyan-300 font-mono truncate">
+              SAM 2.1 · IoU {Math.round(segPreview.iou * 100)}% ·{' '}
+              {Math.round(box.w * frame.width)}×{Math.round(box.h * frame.height)} px
             </span>
           ) : box ? (
             <span className="text-emerald-300 font-mono">
               {Math.round(box.w * frame.width)}×{Math.round(box.h * frame.height)} px
             </span>
           ) : (
-            <span>{t('mosaic.overlayDrawHint')}</span>
+            <span className="truncate">{hintText}</span>
           )}
         </div>
 
@@ -530,8 +823,15 @@ export const MosaicViewportOverlay: React.FC<MosaicViewportOverlayProps> = ({
           ) : (
             <button
               type="button"
-              disabled={!box || isDetecting || isTracking}
-              onClick={() => box && onStartTrack(box, pickedObj)}
+              disabled={!box || isDetecting || isSegmenting || isTracking}
+              onClick={() =>
+                box &&
+                onStartTrack(
+                  box,
+                  pickedObj,
+                  mode === 'click' && promptPoints.length > 0 ? promptPoints : undefined
+                )
+              }
               className="h-8 px-4 rounded-lg bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 shadow-lg shadow-cyan-500/20 cursor-pointer disabled:opacity-40"
             >
               <Play className="w-3.5 h-3.5 fill-current" />

@@ -14,6 +14,8 @@ mod mpv_player;
 #[cfg(not(target_os = "macos"))]
 mod mpv_view;
 mod project;
+mod sam2_tracker;
+mod text_search;
 mod updater;
 
 use ai_models::{AiModelDownloader, AiModelStatus};
@@ -27,7 +29,10 @@ use media_probe::{
     extract_audio_waveform as probe_audio_waveform, probe_external_audio, probe_external_subtitle,
     probe_keyframes_near, probe_media, ExternalAudioInfo, ExternalSubtitleInfo, MediaInfo,
 };
-use mosaic::{CapturedFrame, DetectedObject, MosaicTrack, TrackRequest, TrackResult};
+use mosaic::{
+    CapturedFrame, DetectedObject, MosaicTrack, NormalizedBox, PromptPoint, SegmentPreviewResult,
+    TrackRequest, TrackResult,
+};
 use mpv_player::{AudioPlaybackSpec, MpvPlayer, PreviewMixSource};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -473,6 +478,52 @@ async fn ai_detect_objects(
 }
 
 #[tauri::command]
+async fn ai_sam2_segment_frame(
+    app: AppHandle,
+    input_path: String,
+    time_sec: f64,
+    points: Vec<PromptPoint>,
+    box_opt: Option<NormalizedBox>,
+) -> Result<SegmentPreviewResult, String> {
+    let status = AiModelDownloader::get_status(&app)?;
+    if !status.sam2_ready {
+        return Err("尚未下载 SAM 2.1 Tiny 记忆追踪模型（~79 MB），请先在「模型管理」中下载".to_string());
+    }
+    let sam2_dir = AiModelDownloader::sam2_dir(&app)?;
+    sam2_tracker::sam2_segment_frame(&sam2_dir, &input_path, time_sec, points, box_opt).await
+}
+
+#[tauri::command]
+async fn ai_text_search_objects(
+    app: AppHandle,
+    input_path: String,
+    time_sec: f64,
+    video_w: u32,
+    video_h: u32,
+    query_text: String,
+    conf_threshold: Option<f64>,
+) -> Result<Vec<DetectedObject>, String> {
+    let status = AiModelDownloader::get_status(&app)?;
+    if !status.text_search_ready {
+        return Err(
+            "尚未下载「首帧文字语义查找」模型（CLIP + YOLO-World，~171 MB），请先在「模型管理」中下载"
+                .to_string(),
+        );
+    }
+    let text_dir = AiModelDownloader::text_search_dir(&app)?;
+    text_search::search_objects_by_text(
+        &text_dir,
+        &input_path,
+        time_sec,
+        video_w,
+        video_h,
+        &query_text,
+        conf_threshold.unwrap_or(0.18),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn ai_track_object(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -480,9 +531,18 @@ async fn ai_track_object(
     video_w: u32,
     video_h: u32,
 ) -> Result<TrackResult, String> {
+    let status = AiModelDownloader::get_status(&app)?;
+    if request.use_sam2 && status.sam2_ready {
+        let sam2_dir = AiModelDownloader::sam2_dir(&app)?;
+        return sam2_tracker::sam2_track_object(&app, &state.ai_tracker, &sam2_dir, request).await;
+    }
+
     let tracker_path = AiModelDownloader::tracker_path(&app)?;
     if !tracker_path.is_file() {
-        return Err("尚未下载 AI 目标追踪核心（VitTrack），请先在模型管理中下载任意档位模型".to_string());
+        return Err(
+            "尚未下载 SAM 2.1 Tiny 记忆追踪模型（~79 MB），请先在「模型管理」中一键下载"
+                .to_string(),
+        );
     }
     let det_opt = AiModelDownloader::resolve_detector(&app, request.model_id.as_deref()).ok();
     ai_tracker::track_object(
@@ -569,6 +629,8 @@ pub fn run() {
             ai_import_local_model,
             ai_capture_frame,
             ai_detect_objects,
+            ai_sam2_segment_frame,
+            ai_text_search_objects,
             ai_track_object,
             ai_cancel_tracking,
         ])

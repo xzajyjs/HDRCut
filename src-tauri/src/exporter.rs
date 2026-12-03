@@ -3094,6 +3094,9 @@ mod tests {
                 h: 0.4,
                 confidence: 0.95,
                 is_manual: false,
+                mask_w: None,
+                mask_h: None,
+                mask_bits: None,
             }],
         };
         let split = split_smart_plan_for_mosaics(base, &[mosaic], &kfs, 1560.0, 60.0);

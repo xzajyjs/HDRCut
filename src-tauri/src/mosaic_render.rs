@@ -10,7 +10,7 @@ use crate::exporter::{
     build_vt_vui_metadata_bsf, meta_is_10bit, resolve_hw_smart_encoder, resolve_smart_encoder,
     ExportRequest, SmartCutVideoMeta,
 };
-use crate::mosaic::{MosaicTrack, NormalizedBox};
+use crate::mosaic::{sample_mask_bilinear, MosaicTrack, NormalizedBox};
 
 /// Smoothstep interpolation `3t^2 - 2t^3` on `[0, 1]`.
 #[inline]
@@ -19,8 +19,10 @@ fn smoothstep(t: f32) -> f32 {
     c * c * (3.0 - 2.0 * c)
 }
 
-/// Compute soft mask alpha `[0.0..1.0]` for a pixel `(px, py)` inside box `[x1..x2, y1..y2]`.
+/// Compute soft mask alpha `[0.0..1.0]` for a pixel `(px, py)` inside box `[x1..x2, y1..y2]`,
+/// supporting `rect`, `ellipse`, AND SAM 2.1 pixel-accurate `contour` silhouette masks.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn shape_alpha(
     px: f32,
     py: f32,
@@ -30,9 +32,31 @@ fn shape_alpha(
     y2: f32,
     is_ellipse: bool,
     feather_frac: f32,
+    contour_mask: Option<&(usize, usize, Vec<u8>)>,
 ) -> f32 {
     let rw = (x2 - x1).max(1.0);
     let rh = (y2 - y1).max(1.0);
+    if let Some((mw, mh, mask_px)) = contour_mask {
+        if px < x1 || px >= x2 || py < y1 || py >= y2 {
+            return 0.0;
+        }
+        let u = ((px - x1) / rw).clamp(0.0, 1.0);
+        let v = ((py - y1) / rh).clamp(0.0, 1.0);
+        let mut m = sample_mask_bilinear(mask_px, *mw, *mh, u, v);
+        if feather_frac > 0.05 {
+            let d = feather_frac * 0.045;
+            let s = m * 2.0
+                + sample_mask_bilinear(mask_px, *mw, *mh, (u - d).clamp(0.0, 1.0), v)
+                + sample_mask_bilinear(mask_px, *mw, *mh, (u + d).clamp(0.0, 1.0), v)
+                + sample_mask_bilinear(mask_px, *mw, *mh, u, (v - d).clamp(0.0, 1.0))
+                + sample_mask_bilinear(mask_px, *mw, *mh, u, (v + d).clamp(0.0, 1.0));
+            m = s / 6.0;
+        }
+        let edge = (0.08 + feather_frac * 0.42).clamp(0.06, 0.49);
+        let lo = 0.5 - edge;
+        let hi = 0.5 + edge;
+        return smoothstep((m - lo) / (hi - lo).max(1e-4));
+    }
     if is_ellipse {
         let cx = (x1 + x2) * 0.5;
         let cy = (y1 + y2) * 0.5;
@@ -159,6 +183,7 @@ fn apply_plane_effect<T, FGet, FSet>(
     box_norm: NormalizedBox,
     style: &str,
     is_ellipse: bool,
+    contour_mask: Option<&(usize, usize, Vec<u8>)>,
     block_size: usize,
     blur_radius: usize,
     feather_frac: f32,
@@ -197,6 +222,7 @@ fn apply_plane_effect<T, FGet, FSet>(
                         y2_f,
                         is_ellipse,
                         feather_frac,
+                        contour_mask,
                     );
                     if a > 0.001 {
                         let orig = get_f32(plane[row_off + x]);
@@ -238,6 +264,7 @@ fn apply_plane_effect<T, FGet, FSet>(
                         y2_f,
                         is_ellipse,
                         feather_frac,
+                        contour_mask,
                     );
                     if a > 0.001 {
                         let orig = get_f32(plane[dst_row + x]);
@@ -278,6 +305,7 @@ fn apply_plane_effect<T, FGet, FSet>(
                                 y2_f,
                                 is_ellipse,
                                 feather_frac,
+                                contour_mask,
                             );
                             if a > 0.001 {
                                 let orig = get_f32(plane[row + x]);
@@ -315,7 +343,7 @@ pub fn apply_mosaics_yuv420p8(
     let min_dim = w.min(h) as f64;
 
     for track in tracks {
-        let Some(b) = track.sample_box(source_time) else {
+        let Some((b, contour_mask)) = track.sample_box_and_mask(source_time) else {
             continue;
         };
         let is_ellipse = track.shape == "ellipse";
@@ -337,6 +365,7 @@ pub fn apply_mosaics_yuv420p8(
             b,
             &track.style,
             is_ellipse,
+            contour_mask.as_ref(),
             block_y,
             blur_y,
             feather_frac,
@@ -351,6 +380,7 @@ pub fn apply_mosaics_yuv420p8(
             b,
             &track.style,
             is_ellipse,
+            contour_mask.as_ref(),
             block_c,
             blur_c,
             feather_frac,
@@ -365,6 +395,7 @@ pub fn apply_mosaics_yuv420p8(
             b,
             &track.style,
             is_ellipse,
+            contour_mask.as_ref(),
             block_c,
             blur_c,
             feather_frac,
@@ -404,7 +435,7 @@ pub fn apply_mosaics_yuv420p10le(
     let min_dim = w.min(h) as f64;
 
     for track in tracks {
-        let Some(b) = track.sample_box(source_time) else {
+        let Some((b, contour_mask)) = track.sample_box_and_mask(source_time) else {
             continue;
         };
         let is_ellipse = track.shape == "ellipse";
@@ -426,6 +457,7 @@ pub fn apply_mosaics_yuv420p10le(
             b,
             &track.style,
             is_ellipse,
+            contour_mask.as_ref(),
             block_y,
             blur_y,
             feather_frac,
@@ -440,6 +472,7 @@ pub fn apply_mosaics_yuv420p10le(
             b,
             &track.style,
             is_ellipse,
+            contour_mask.as_ref(),
             block_c,
             blur_c,
             feather_frac,
@@ -454,6 +487,7 @@ pub fn apply_mosaics_yuv420p10le(
             b,
             &track.style,
             is_ellipse,
+            contour_mask.as_ref(),
             block_c,
             blur_c,
             feather_frac,
@@ -1031,6 +1065,9 @@ mod tests {
                 h: 0.5,
                 confidence: 1.0,
                 is_manual: true,
+                mask_w: None,
+                mask_h: None,
+                mask_bits: None,
             }],
         };
 
@@ -1053,6 +1090,51 @@ mod tests {
         let center = u16::from_le_bytes([buf10[center_off], buf10[center_off + 1]]);
         assert_eq!(corner, 512, "10-bit corner outside box must stay bit-exact");
         assert_ne!(center, 512, "10-bit center inside box must be mosaicked");
+    }
+
+    #[test]
+    fn test_contour_silhouette_mask_renders_exact_pixels() {
+        let w = 64;
+        let h = 64;
+        // Build an L-shaped 64x64 silhouette mask: top-left quadrant = 1, bottom-right quadrant = 0
+        let mut grid = vec![0u8; 64 * 64];
+        for gy in 0..32 {
+            for gx in 0..32 {
+                grid[gy * 64 + gx] = 1;
+            }
+        }
+        let bits = crate::mosaic::encode_mask_bits(&grid);
+        let track = MosaicTrack {
+            id: "contour1".into(),
+            name: "人物 #1".into(),
+            class_label: Some("person".into()),
+            enabled: true,
+            style: "solid".into(),
+            shape: "contour".into(),
+            intensity: 50.0,
+            feather: 0.0,
+            padding: 0.0,
+            solid_color: "#FF0000".into(),
+            start_time: 0.0,
+            end_time: 5.0,
+            keyframes: vec![MosaicKeyframe {
+                time: 1.0,
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+                confidence: 0.98,
+                is_manual: false,
+                mask_w: Some(64),
+                mask_h: Some(64),
+                mask_bits: Some(bits),
+            }],
+        };
+
+        let mut buf8 = vec![128u8; w * h + 2 * (w / 2) * (h / 2)];
+        apply_mosaics_yuv420p8(&mut buf8, w, h, &[track], 1.0, false);
+        assert_ne!(buf8[10 * w + 10], 128, "inside silhouette must be mosaicked");
+        assert_eq!(buf8[50 * w + 50], 128, "inside bbox but outside silhouette must remain untouched!");
     }
 
     #[test]
@@ -1090,6 +1172,9 @@ mod tests {
                     h: 0.5,
                     confidence: 1.0,
                     is_manual: true,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
                 }],
             };
             apply_mosaics_yuv420p8(&mut copy, w, h, &[track], 1.0, false);
@@ -1203,6 +1288,9 @@ mod tests {
                     h: 0.3,
                     confidence: 1.0,
                     is_manual: true,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
                 }],
             }],
         };

@@ -1,4 +1,7 @@
+use base64::Engine;
 use serde::{Deserialize, Serialize};
+
+pub const MASK_GRID_SIZE: usize = 64;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -7,6 +10,86 @@ pub struct NormalizedBox {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptPoint {
+    /// Normalized X coordinate in [0.0, 1.0]
+    pub x: f64,
+    /// Normalized Y coordinate in [0.0, 1.0]
+    pub y: f64,
+    /// 1 = positive foreground click, 0 = negative background click
+    pub label: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentPreviewResult {
+    pub r#box: NormalizedBox,
+    pub mask_w: u32,
+    pub mask_h: u32,
+    pub mask_bits: String,
+    pub iou: f64,
+    pub object_score: f64,
+}
+
+/// Bitpack a binary mask (`0` or non-zero per pixel) into LSB-first bytes and base64-encode.
+pub fn encode_mask_bits(mask: &[u8]) -> String {
+    let n_bytes = (mask.len() + 7) / 8;
+    let mut bytes = vec![0u8; n_bytes];
+    for (i, &v) in mask.iter().enumerate() {
+        if v > 0 {
+            bytes[i >> 3] |= 1u8 << (i & 7);
+        }
+    }
+    base64::engine::general_purpose::STANDARD.encode(&bytes)
+}
+
+/// Decode a base64 bitpacked mask back into `0u8 | 255u8` alpha values of length `w * h`.
+pub fn decode_mask_bits(bits_b64: &str, w: usize, h: usize) -> Option<Vec<u8>> {
+    let total = w.checked_mul(h)?;
+    if total == 0 || total > 256 * 256 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(bits_b64).ok()?;
+    if bytes.len() < (total + 7) / 8 {
+        return None;
+    }
+    let mut out = vec![0u8; total];
+    for i in 0..total {
+        if (bytes[i >> 3] & (1u8 << (i & 7))) != 0 {
+            out[i] = 255;
+        }
+    }
+    Some(out)
+}
+
+/// Bilinearly sample a `w × h` `u8` alpha mask at normalized coordinates `(u, v)` in `[0, 1]`.
+#[inline]
+pub fn sample_mask_bilinear(mask: &[u8], w: usize, h: usize, u: f32, v: f32) -> f32 {
+    if w == 0 || h == 0 || mask.len() < w * h {
+        return 0.0;
+    }
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return 0.0;
+    }
+    let fx = (u * (w - 1) as f32).clamp(0.0, (w - 1) as f32);
+    let fy = (v * (h - 1) as f32).clamp(0.0, (h - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let v00 = mask[y0 * w + x0] as f32;
+    let v10 = mask[y0 * w + x1] as f32;
+    let v01 = mask[y1 * w + x0] as f32;
+    let v11 = mask[y1 * w + x1] as f32;
+    let top = v00 + (v10 - v00) * tx;
+    let bot = v01 + (v11 - v01) * tx;
+    (top + (bot - top) * ty) * (1.0 / 255.0)
 }
 
 impl NormalizedBox {
@@ -63,6 +146,13 @@ pub struct MosaicKeyframe {
     pub confidence: f64,
     #[serde(default)]
     pub is_manual: bool,
+    /// Optional compact bitpacked pixel silhouette mask cropped to `[x..x+w, y..y+h]` (SAM 2.1 Tiny)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_w: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_h: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_bits: Option<String>,
 }
 
 fn default_confidence() -> f64 {
@@ -171,6 +261,42 @@ impl MosaicTrack {
         Some(raw.expanded(self.padding))
     }
 
+    /// Sample both the padded bounding box and (when present) the nearest keyframe's decoded
+    /// `u8` silhouette alpha mask `(w, h, pixels)` for pixel-accurate `contour` rendering.
+    pub fn sample_box_and_mask(
+        &self,
+        source_time: f64,
+    ) -> Option<(NormalizedBox, Option<(usize, usize, Vec<u8>)>)> {
+        let b = self.sample_box(source_time)?;
+        if self.shape != "contour" {
+            return Some((b, None));
+        }
+        let kfs = &self.keyframes;
+        let nearest = if kfs.len() == 1 || source_time <= kfs[0].time {
+            &kfs[0]
+        } else if source_time >= kfs[kfs.len() - 1].time {
+            &kfs[kfs.len() - 1]
+        } else {
+            let idx = kfs.partition_point(|k| k.time < source_time);
+            let a = &kfs[idx.saturating_sub(1)];
+            let b_kf = &kfs[idx.min(kfs.len() - 1)];
+            if (source_time - a.time).abs() <= (b_kf.time - source_time).abs() {
+                a
+            } else {
+                b_kf
+            }
+        };
+        let mask = match (&nearest.mask_bits, nearest.mask_w, nearest.mask_h) {
+            (Some(bits), Some(mw), Some(mh)) => {
+                let w = mw as usize;
+                let h = mh as usize;
+                decode_mask_bits(bits, w, h).map(|px| (w, h, px))
+            }
+            _ => None,
+        };
+        Some((b, mask))
+    }
+
     pub fn parse_solid_rgb(&self) -> (u8, u8, u8) {
         let hex = self.solid_color.trim().trim_start_matches('#');
         if hex.len() == 6 {
@@ -232,6 +358,12 @@ pub struct TrackRequest {
     pub score_threshold: f64,
     #[serde(default)]
     pub total_duration: f64,
+    /// Optional user point prompts (for SAM 2.1 Click-to-Track any object)
+    #[serde(default)]
+    pub prompt_points: Option<Vec<PromptPoint>>,
+    /// Prefer SAM 2.1 Tiny memory-bank tracker when installed (default true in v2.1)
+    #[serde(default = "default_true")]
+    pub use_sam2: bool,
 }
 
 fn default_sample_fps() -> f64 {
@@ -407,6 +539,9 @@ mod tests {
                     h: 0.4,
                     confidence: 0.9,
                     is_manual: false,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
                 },
                 MosaicKeyframe {
                     time: 3.0,
@@ -416,6 +551,9 @@ mod tests {
                     h: 0.4,
                     confidence: 0.9,
                     is_manual: false,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
                 },
             ],
         };
@@ -460,6 +598,9 @@ mod tests {
                     h: 0.3,
                     confidence: 0.95,
                     is_manual: false,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
                 },
                 MosaicKeyframe {
                     time: 5.0,
@@ -469,6 +610,9 @@ mod tests {
                     h: 0.3,
                     confidence: 0.95,
                     is_manual: false,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
                 },
                 MosaicKeyframe {
                     time: 8.0,
@@ -478,6 +622,9 @@ mod tests {
                     h: 0.3,
                     confidence: 0.95,
                     is_manual: false,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
                 },
             ],
         };

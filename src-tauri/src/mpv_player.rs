@@ -1304,9 +1304,13 @@ fn build_live_mosaic_boxes(
     selected_id: Option<&str>,
     cur_t: f64,
 ) -> Vec<crate::mpv_mac_gl::LiveMosaicBox> {
-    let active: Vec<(&crate::mosaic::MosaicTrack, crate::mosaic::NormalizedBox)> = tracks
+    let active: Vec<(
+        &crate::mosaic::MosaicTrack,
+        crate::mosaic::NormalizedBox,
+        Option<(usize, usize, Vec<u8>)>,
+    )> = tracks
         .iter()
-        .filter_map(|t| t.sample_box(cur_t).map(|b| (t, b)))
+        .filter_map(|t| t.sample_box_and_mask(cur_t).map(|(b, m)| (t, b, m)))
         .collect();
     if active.is_empty() {
         return Vec::new();
@@ -1326,7 +1330,7 @@ fn build_live_mosaic_boxes(
     active
         .into_iter()
         .take(crate::mpv_mac_gl::MAX_LIVE_MOSAICS)
-        .map(|(track, b)| {
+        .map(|(track, b, mask_opt)| {
             let x1 = ((off_x + b.x * draw_w) / osd_w).clamp(0.0, 1.0) as f32;
             let y1 = ((off_y + b.y * draw_h) / osd_h).clamp(0.0, 1.0) as f32;
             let x2 = ((off_x + (b.x + b.w) * draw_w) / osd_w).clamp(0.0, 1.0) as f32;
@@ -1336,7 +1340,20 @@ fn build_live_mosaic_boxes(
                 "solid" => 2,
                 _ => 0,
             };
-            let shape = if track.shape == "ellipse" { 1 } else { 0 };
+            let mask_alpha = mask_opt.and_then(|(mw, mh, px)| {
+                if mw == 64 && mh == 64 && px.len() == 4096 {
+                    Some(px)
+                } else {
+                    None
+                }
+            });
+            let shape = if track.shape == "contour" && mask_alpha.is_some() {
+                2
+            } else if track.shape == "ellipse" {
+                1
+            } else {
+                0
+            };
             let (sr, sg, sb) = track.parse_solid_rgb();
             crate::mpv_mac_gl::LiveMosaicBox {
                 x1,
@@ -1351,6 +1368,7 @@ fn build_live_mosaic_boxes(
                 g: sg as f32 / 255.0,
                 b: sb as f32 / 255.0,
                 selected: if selected_id == Some(track.id.as_str()) { 1 } else { 0 },
+                mask_alpha,
             }
         })
         .collect()

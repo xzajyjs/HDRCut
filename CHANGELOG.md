@@ -7,6 +7,32 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.1.0] - 2026-12-03
+
+### English
+- **SAM 2.1 Tiny Video Memory Tracker (`~79 MB`, Pure-Rust Metal GPU, Replacing VitTrack as Primary Engine)**:
+  - **Click-to-Track Any Object**: Left-click positive points (`+`) and right-click negative points (`-`) on any object in the video (not limited to COCO 80 classes — faces, license plates, tattoos, logos, phone screens, signs, props) for instant **~8 ms** cached silhouette refinement on Apple Silicon Metal GPU.
+  - **Full SAM 2.1 Video Memory Bank**: Implements the official 7-frame spatial memory bank + 16 object pointers (`pointer_tpos` + temporal positional encoding) with in-graph occlusion gating (`object_score_logits <= 0`) and bidirectional tracking (~11 FPS on Apple Silicon Metal GPU, ~88.7 ms/frame), maintaining lock across full occlusions, turning, and crowds without drifting.
+  - **Pixel-Accurate Silhouette Censoring (`shape: "contour"`)**: Stores compact `64×64` bitpacked silhouette masks per keyframe and renders smooth, pixel-exact contour pixelation, Gaussian blur, and solid masking in both **live 4K 60fps HDR macOS Metal/OpenGL preview** (`GL_R8` GPU mask atlas) and **8-bit / 10-bit HDR export** (`yuv420p` & `yuv420p10le`), toggleable alongside `rect` and `ellipse`.
+- **Anchor-Frame Open-Vocabulary Text Semantic Object Search**:
+  - Added local **CLIP ViT-B/32 (FP16) + YOLOv8s-World v2** open-vocabulary semantic search (`~170 MB`, ~25 ms/query on Metal GPU) with a built-in 150+ entry Chinese-to-English phrase & compositional attribute translator (e.g. `车牌`, `人脸`, `路牌`, `穿红衣服的人`, `手机屏幕`, `logo`, `license plate`, up to 8 comma-separated targets at once).
+  - Click any matched semantic result on the anchor frame to lock its SAM 2.1 silhouette and track across the video.
+- **Upgraded AI Model Manager**:
+  - Dedicated v2.1 Core Engines section in the Model Manager to download, track progress, cancel, or delete **SAM 2.1 Tiny (~79 MB)** and **Text Semantic Search (~170 MB)** with dual HuggingFace / HF-Mirror fallback, alongside the 5-tier YOLO11 detector presets.
+
+### 中文
+- **全新 SAM 2.1 Tiny 时序记忆追踪引擎（约 79 MB，纯 Rust + Apple Silicon Metal GPU，全面替代 VitTrack 成为主引擎）**：
+  - **任意物体一点即追**：在画面任意位置左键点击选中（`+`）、右键排除背景（`-`），不再受限于 COCO 80 类，支持人脸、车牌、纹身、商标、手机屏幕、路牌或任意自定义物体；首帧编码缓存后二次微调点击仅需 **~8 ms** 即时刷新精准轮廓。
+  - **完整视频时序记忆库**：内置官方 SAM 2.1 7 帧空间记忆库 + 16 组目标指针（含时序位置编码与图内遮挡分数门控 `object_score_logits`），支持前后双向追踪（Apple Silicon Metal GPU 实测约 **88.7 ms/帧，~11.3 FPS**），面对人物转身、遮挡重现和人群交叉不再轻易跟丢或漂移。
+  - **像素级精准轮廓打码（`精准轮廓 / contour`）**：每关键帧存储紧凑 `64×64` 位图轮廓掩码，并在 **4K 60fps HDR 实时 GPU 预览**（`GL_R8` 掩码图集着色器）与 **8-bit / 10-bit HDR 导出**（`yuv420p` / `yuv420p10le`）中按真实物体边缘进行像素马赛克、高斯模糊或纯色遮挡，可随时与矩形、椭圆自由切换。
+- **首帧文字语义查找（开放词汇目标检索）**：
+  - 集成纯本地 **CLIP ViT-B/32 (FP16) + YOLOv8s-World v2** 开放词汇检测引擎（约 170 MB，Metal GPU 单次检索约 **25 ms**），内置 150+ 中英语义词典与「颜色+服饰+目标」组合短语翻译器，支持直接输入中文或英文关键词（如 `车牌`、`人脸`、`路牌`、`穿红衣服的人`、`手机屏幕`、`logo`，支持逗号分隔同时检索最多 8 类目标）。
+  - 检索命中后点击目标框即可直接移交 SAM 2.1 锁定轮廓并动态追踪。
+- **AI 模型管理器升级**：
+  - 在模型管理器顶部新增 v2.1 核心引擎专区，支持一键下载（HuggingFace + HF-Mirror 双源自动切换）、进度条、取消与单独删除 **SAM 2.1 Tiny** 与 **首帧文字语义查找引擎**，并完整保留 5 档 YOLO11 检测模型切换。
+
+---
+
 ## [2.0.6] - 2026-12-03
 
 ### English

@@ -196,13 +196,29 @@ export interface EditableSubtitleTrack {
 }
 
 export type MosaicStyle = 'pixelate' | 'blur' | 'solid';
-export type MosaicShape = 'rect' | 'ellipse';
+export type MosaicShape = 'rect' | 'ellipse' | 'contour';
 
 export interface NormalizedBox {
   x: number;
   y: number;
   w: number;
   h: number;
+}
+
+export interface PromptPoint {
+  x: number;
+  y: number;
+  /** 1 = foreground positive click, 0 = background negative click */
+  label: number;
+}
+
+export interface SegmentPreviewResult {
+  box: NormalizedBox;
+  maskW: number;
+  maskH: number;
+  maskBits: string;
+  iou: number;
+  objectScore: number;
 }
 
 export interface MosaicKeyframe {
@@ -213,6 +229,9 @@ export interface MosaicKeyframe {
   h: number;
   confidence: number;
   isManual?: boolean;
+  maskW?: number;
+  maskH?: number;
+  maskBits?: string;
 }
 
 export interface MosaicTrack {
@@ -267,6 +286,12 @@ export interface AiModelItemStatus {
 export interface AiModelStatus {
   detectorReady: boolean;
   trackerReady: boolean;
+  sam2Ready: boolean;
+  sam2SizeBytes: number;
+  sam2ApproxBytes: number;
+  textSearchReady: boolean;
+  textSearchSizeBytes: number;
+  textSearchApproxBytes: number;
   detectorSizeBytes: number;
   trackerSizeBytes: number;
   totalSizeBytes: number;

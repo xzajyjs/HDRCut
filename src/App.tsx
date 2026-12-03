@@ -26,6 +26,8 @@ import type {
   MosaicTrack,
   NormalizedBox,
   PlayerStateEvent,
+  PromptPoint,
+  SegmentPreviewResult,
   TabSession,
   ToolStatus,
   TrackProgressEvent,
@@ -163,7 +165,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '2.0.6';
+const APP_VERSION = '2.1.0';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -322,6 +324,7 @@ export function App() {
     detectedObjects: DetectedObject[];
     isDetecting: boolean;
     initialBox: NormalizedBox | null;
+    initialTextQuery?: string;
     adjustTrackId?: string;
   } | null>(null);
   const [pendingCloseAction, setPendingCloseAction] = useState<{
@@ -2135,14 +2138,21 @@ export function App() {
   }, [aiModelStatus, activeAiModelId, handleSelectAiModel]);
 
   const handleDownloadAiModel = useCallback(
-    async (modelId: AiModelId) => {
+    async (modelId: string) => {
       setDownloadingModelId(modelId);
       setAiModelProgress(null);
       try {
         const status = await invoke<AiModelStatus>('ai_download_models', { modelId });
         setAiModelStatus(status);
-        // Auto-switch to the newly downloaded model so the user can use it right away!
-        if (status.models.some((m) => m.id === modelId && m.installed)) {
+        // Auto-switch when downloading a YOLO11 tier
+        if (
+          (modelId === 'yolo11n' ||
+            modelId === 'yolo11s' ||
+            modelId === 'yolo11m' ||
+            modelId === 'yolo11l' ||
+            modelId === 'yolo11x') &&
+          status.models.some((m) => m.id === modelId && m.installed)
+        ) {
           handleSelectAiModel(modelId);
         }
       } catch (err) {
@@ -2221,14 +2231,15 @@ export function App() {
   );
 
   const ensureModelsForAction = useCallback(
-    async (needDetector: boolean): Promise<boolean> => {
+    async (needDetector: boolean): Promise<AiModelStatus | null> => {
       const st = await invoke<AiModelStatus>('ai_models_status').catch(() => aiModelStatus);
       if (st) setAiModelStatus(st);
-      const ready = Boolean(st?.trackerReady && (!needDetector || st?.detectorReady));
-      if (ready) return true;
-      // Open the 5-tier Model Manager so the user can pick Fast/Balanced/Accurate/High/Ultra!
+      const hasTracker = Boolean(st?.sam2Ready || st?.trackerReady);
+      const ready = Boolean(hasTracker && (!needDetector || st?.detectorReady));
+      if (ready && st) return st;
+      // Open the Model Manager so the user can download SAM 2.1 Tiny or YOLO11 models
       setShowModelManager(true);
-      return false;
+      return null;
     },
     [aiModelStatus]
   );
@@ -2312,12 +2323,171 @@ export function App() {
     }
   }, [media, playerState.time_pos, handleSkimEnd]);
 
-  const handleStartMosaicTrack = useCallback(
-    async (box: NormalizedBox, pickedObj: DetectedObject | null) => {
-      if (!media || !media.video || !mosaicOverlay) return;
-      const ok = await ensureModelsForAction(false);
-      if (!ok) return;
+  const handleStartSam2Click = useCallback(async () => {
+    if (!media || !media.video) return;
+    handleSkimEnd(false);
+    await invoke('player_set_pause', { paused: true }).catch(() => {});
+    const st = await invoke<AiModelStatus>('ai_models_status').catch(() => aiModelStatus);
+    if (st) setAiModelStatus(st);
+    if (!st?.sam2Ready) {
+      setShowModelManager(true);
+      return;
+    }
 
+    const anchorTime = playerState.time_pos || 0;
+    try {
+      const frame = await invoke<CapturedFrame>('ai_capture_frame', {
+        inputPath: media.file_path,
+        timeSec: anchorTime,
+        fallbackW: media.video.width,
+        fallbackH: media.video.height,
+      });
+      setMosaicOverlay({
+        mode: 'click',
+        frame,
+        anchorTime,
+        detectedObjects: [],
+        isDetecting: false,
+        initialBox: null,
+      });
+    } catch (err) {
+      setAiModelProgress({
+        status: 'error',
+        model: 'sam21_tiny',
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        message: String(err),
+      });
+    }
+  }, [media, playerState.time_pos, handleSkimEnd, aiModelStatus]);
+
+  const handleSam2SegmentOnOverlay = useCallback(
+    async (
+      points: PromptPoint[],
+      boxOpt: NormalizedBox | null
+    ): Promise<SegmentPreviewResult | null> => {
+      if (!media || !mosaicOverlay) return null;
+      try {
+        return await invoke<SegmentPreviewResult>('ai_sam2_segment_frame', {
+          inputPath: media.file_path,
+          timeSec: mosaicOverlay.anchorTime,
+          points,
+          boxOpt,
+        });
+      } catch (err) {
+        setAiModelProgress({
+          status: 'error',
+          model: 'sam21_tiny',
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          message: String(err),
+        });
+        return null;
+      }
+    },
+    [media, mosaicOverlay]
+  );
+
+  const handleRunTextSearchInOverlay = useCallback(
+    async (query: string) => {
+      if (!media || !media.video || !mosaicOverlay || !query.trim()) return;
+      setMosaicOverlay((prev) =>
+        prev ? { ...prev, isDetecting: true, detectedObjects: [], initialTextQuery: query } : null
+      );
+      try {
+        const objs = await invoke<DetectedObject[]>('ai_text_search_objects', {
+          inputPath: media.file_path,
+          timeSec: mosaicOverlay.anchorTime,
+          videoW: media.video.width,
+          videoH: media.video.height,
+          queryText: query,
+          confThreshold: 0.16,
+        });
+        setMosaicOverlay((prev) =>
+          prev ? { ...prev, detectedObjects: objs, isDetecting: false } : null
+        );
+      } catch (err) {
+        setMosaicOverlay((prev) => (prev ? { ...prev, isDetecting: false } : null));
+        setAiModelProgress({
+          status: 'error',
+          model: 'text_search',
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          message: String(err),
+        });
+      }
+    },
+    [media, mosaicOverlay]
+  );
+
+  const handleStartTextSearch = useCallback(
+    async (query: string) => {
+      if (!media || !media.video) return;
+      handleSkimEnd(false);
+      await invoke('player_set_pause', { paused: true }).catch(() => {});
+      const st = await invoke<AiModelStatus>('ai_models_status').catch(() => aiModelStatus);
+      if (st) setAiModelStatus(st);
+      if (!st?.textSearchReady) {
+        setShowModelManager(true);
+        return;
+      }
+
+      const anchorTime = playerState.time_pos || 0;
+      try {
+        const frame = await invoke<CapturedFrame>('ai_capture_frame', {
+          inputPath: media.file_path,
+          timeSec: anchorTime,
+          fallbackW: media.video.width,
+          fallbackH: media.video.height,
+        });
+        const cleanQuery = query.trim();
+        setMosaicOverlay({
+          mode: 'text',
+          frame,
+          anchorTime,
+          detectedObjects: [],
+          isDetecting: Boolean(cleanQuery),
+          initialBox: null,
+          initialTextQuery: cleanQuery,
+        });
+        if (cleanQuery) {
+          const objs = await invoke<DetectedObject[]>('ai_text_search_objects', {
+            inputPath: media.file_path,
+            timeSec: anchorTime,
+            videoW: media.video.width,
+            videoH: media.video.height,
+            queryText: cleanQuery,
+            confThreshold: 0.16,
+          });
+          setMosaicOverlay((prev) =>
+            prev ? { ...prev, detectedObjects: objs, isDetecting: false } : null
+          );
+        }
+      } catch (err) {
+        setMosaicOverlay(null);
+        setAiModelProgress({
+          status: 'error',
+          model: 'text_search',
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          message: String(err),
+        });
+      }
+    },
+    [media, playerState.time_pos, handleSkimEnd, aiModelStatus]
+  );
+
+  const handleStartMosaicTrack = useCallback(
+    async (box: NormalizedBox, pickedObj: DetectedObject | null, promptPoints?: PromptPoint[]) => {
+      if (!media || !media.video || !mosaicOverlay) return;
+      const st = await ensureModelsForAction(false);
+      if (!st) return;
+
+      const useSam2 = Boolean(st.sam2Ready);
       setIsTrackingMosaic(true);
       setTrackProgress(null);
       try {
@@ -2328,12 +2498,14 @@ export function App() {
             initialBox: box,
             direction: trackDirection,
             modelId: activeAiModelId,
-            targetClassId: pickedObj ? pickedObj.classId : null,
-            sampleFps: 15,
+            targetClassId: pickedObj && pickedObj.classId < 1000 ? pickedObj.classId : null,
+            sampleFps: useSam2 ? 10 : 15,
             maxDurationSec: 120,
             stopOnSceneCut,
             scoreThreshold: 0.28,
             totalDuration: duration,
+            promptPoints: promptPoints && promptPoints.length > 0 ? promptPoints : null,
+            useSam2,
           },
           videoW: media.video.width,
           videoH: media.video.height,
@@ -2343,6 +2515,7 @@ export function App() {
         const baseLabel = pickedObj
           ? `${locale === 'zh' ? pickedObj.labelZh : pickedObj.label} #${existingCount}`
           : t('mosaic.customRegion', { n: existingCount });
+        const hasMask = res.keyframes.some((k) => Boolean(k.maskBits));
 
         const newTrack: MosaicTrack = {
           id: `mosaic_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2350,10 +2523,10 @@ export function App() {
           classLabel: pickedObj?.label ?? 'custom',
           enabled: true,
           style: 'pixelate',
-          shape: pickedObj?.label === 'person' ? 'rect' : 'rect',
+          shape: hasMask ? 'contour' : 'rect',
           intensity: 45,
           feather: 15,
-          padding: 8,
+          padding: hasMask ? 0 : 8,
           solidColor: '#000000',
           startTime: res.startTime,
           endTime: res.endTime,
@@ -2491,9 +2664,10 @@ export function App() {
   const handleRetrackMosaicForward = useCallback(
     async (box: NormalizedBox) => {
       if (!media || !media.video || !mosaicOverlay?.adjustTrackId) return;
-      const ok = await ensureModelsForAction(false);
-      if (!ok) return;
+      const st = await ensureModelsForAction(false);
+      if (!st) return;
 
+      const useSam2 = Boolean(st.sam2Ready);
       const tid = mosaicOverlay.adjustTrackId;
       const anchorT = mosaicOverlay.anchorTime;
       setIsTrackingMosaic(true);
@@ -2507,11 +2681,13 @@ export function App() {
             direction: 'forward',
             modelId: activeAiModelId,
             targetClassId: null,
-            sampleFps: 15,
+            sampleFps: useSam2 ? 10 : 15,
             maxDurationSec: 120,
             stopOnSceneCut,
             scoreThreshold: 0.28,
             totalDuration: duration,
+            promptPoints: null,
+            useSam2,
           },
           videoW: media.video.width,
           videoH: media.video.height,
@@ -2543,6 +2719,7 @@ export function App() {
       media,
       mosaicOverlay,
       ensureModelsForAction,
+      activeAiModelId,
       stopOnSceneCut,
       duration,
       recordHistory,
@@ -4566,6 +4743,8 @@ export function App() {
                   isTracking={isTrackingMosaic}
                   trackingMessage={trackProgress?.message}
                   initialBox={mosaicOverlay.initialBox}
+                  initialTextQuery={mosaicOverlay.initialTextQuery}
+                  sam2Ready={Boolean(aiModelStatus?.sam2Ready)}
                   previewStyle={(() => {
                     const tr = (activeTab.mosaicTracks || []).find(
                       (m) => m.id === (mosaicOverlay.adjustTrackId || selectedMosaicId)
@@ -4581,14 +4760,16 @@ export function App() {
                         }
                       : {
                           style: 'pixelate',
-                          shape: 'rect',
+                          shape: 'contour',
                           intensity: 45,
                           feather: 15,
-                          padding: 8,
+                          padding: 0,
                           solidColor: '#000000',
                         };
                   })()}
-                  onStartTrack={(box, obj) => void handleStartMosaicTrack(box, obj)}
+                  onSam2Segment={handleSam2SegmentOnOverlay}
+                  onRunTextSearch={(q) => void handleRunTextSearchInOverlay(q)}
+                  onStartTrack={(box, obj, pts) => void handleStartMosaicTrack(box, obj, pts)}
                   onSaveAnchorOnly={handleSaveMosaicAnchorOnly}
                   onRetrackForward={(box) => void handleRetrackMosaicForward(box)}
                   onCancelTracking={handleCancelMosaicTracking}
@@ -4846,8 +5027,11 @@ export function App() {
                 onToggleSceneCut={setStopOnSceneCut}
                 onSelectModel={handleSelectAiModel}
                 onOpenModelManager={() => setShowModelManager(true)}
-                onQuickDownloadRecommended={() => void handleDownloadAiModel('yolo11s')}
+                onQuickDownloadRecommended={() => void handleDownloadAiModel('sam21_tiny')}
+                onDownloadBundle={(bid) => void handleDownloadAiModel(bid)}
                 onCancelDownloadModels={handleCancelDownloadAiModels}
+                onStartSam2Click={() => void handleStartSam2Click()}
+                onStartTextSearch={(q) => void handleStartTextSearch(q)}
                 onStartAiDetect={() => void handleStartAiDetect()}
                 onStartManualDraw={() => void handleStartManualDraw()}
                 onCancelTracking={handleCancelMosaicTracking}

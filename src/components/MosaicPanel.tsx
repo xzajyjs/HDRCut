@@ -7,8 +7,10 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  MousePointerClick,
   Pencil,
   ScanSearch,
+  Search,
   Settings2,
   ShieldAlert,
   SquareDashedMousePointer,
@@ -44,7 +46,10 @@ interface MosaicPanelProps {
   onSelectModel: (id: AiModelId) => void;
   onOpenModelManager: () => void;
   onQuickDownloadRecommended: () => void;
+  onDownloadBundle: (bundleId: 'sam21_tiny' | 'text_search') => void;
   onCancelDownloadModels: () => void;
+  onStartSam2Click: () => void;
+  onStartTextSearch: (query: string) => void;
   onStartAiDetect: () => void;
   onStartManualDraw: () => void;
   onCancelTracking: () => void;
@@ -74,7 +79,10 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
   onSelectModel,
   onOpenModelManager,
   onQuickDownloadRecommended,
+  onDownloadBundle,
   onCancelDownloadModels,
+  onStartSam2Click,
+  onStartTextSearch,
   onStartAiDetect,
   onStartManualDraw,
   onCancelTracking,
@@ -86,11 +94,15 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
 }) => {
   const { t } = useI18n();
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
+  const [textQuery, setTextQuery] = useState('');
 
   const installedModels = (modelStatus?.models ?? []).filter((m) => m.installed);
-  const modelsReady = Boolean(modelStatus?.trackerReady && installedModels.length > 0);
+  const sam2Ready = Boolean(modelStatus?.sam2Ready);
+  const textSearchReady = Boolean(modelStatus?.textSearchReady);
+  const modelsReady = Boolean(sam2Ready || (modelStatus?.trackerReady && installedModels.length > 0));
   const isDownloadingModels = Boolean(downloadingModelId);
   const selectedTrack = tracks.find((tr) => tr.id === selectedTrackId) ?? tracks[0] ?? null;
+  const selectedHasMask = Boolean(selectedTrack?.keyframes.some((k) => Boolean(k.maskBits)));
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -99,11 +111,22 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
         {/* Compact Active Model Bar (always visible so users can switch/manage/delete models anytime!) */}
         <div className="p-2 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
           <div className="flex items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1.5 min-w-0">
+            <div className="flex items-center gap-1 min-w-0 flex-wrap">
               <Cpu className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-              <span className="text-[10px] font-medium text-zinc-400 shrink-0">
-                {t('mosaic.activeModel')}
-              </span>
+              {sam2Ready ? (
+                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/35 text-[9px] font-mono font-semibold text-cyan-200 shrink-0">
+                  SAM 2.1
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isDownloadingModels}
+                  onClick={() => onDownloadBundle('sam21_tiny')}
+                  className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[9px] font-medium text-amber-200 cursor-pointer transition-colors shrink-0 disabled:opacity-40"
+                >
+                  {t('mosaic.downloadSam2')}
+                </button>
+              )}
               {modelStatus?.aiBackend && modelStatus.aiBackend.includes('Metal') && (
                 <span
                   title="Apple Silicon Metal GPU + VideoToolbox"
@@ -119,9 +142,7 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
               className="h-6 px-2 rounded-md bg-white/[0.07] hover:bg-cyan-500/20 border border-white/[0.09] hover:border-cyan-400/40 text-[10px] font-medium text-cyan-200 flex items-center gap-1 cursor-pointer transition-colors shrink-0"
             >
               <Settings2 className="w-3 h-3" />
-              <span>
-                {t('mosaic.manageModels')} ({installedModels.length}/5)
-              </span>
+              <span>{t('mosaic.manageModels')}</span>
             </button>
           </div>
 
@@ -222,24 +243,66 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
           )}
         </div>
 
-        {/* Primary Action Buttons: AI Detect & Manual Box (identical non-scaling border-highlight hover) */}
+        {/* Primary v2.1 Hero Action: Click-to-Track Any Object (SAM 2.1 Tiny) */}
+        <button
+          type="button"
+          disabled={!hasMedia || isTracking || isDownloadingModels}
+          onClick={onStartSam2Click}
+          className="w-full h-9 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/45 hover:border-cyan-300/75 text-cyan-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <MousePointerClick className="w-4 h-4 text-cyan-300 shrink-0" />
+          <span className="truncate">{t('mosaic.clickTrack')}</span>
+        </button>
+
+        {/* Anchor-Frame Text Semantic Search Bar (CLIP + YOLO-World v2) */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!hasMedia || isTracking || isDownloadingModels) return;
+            onStartTextSearch(textQuery.trim());
+          }}
+          className="flex items-center gap-1.5"
+        >
+          <div className="flex-1 min-w-0 h-8 px-2 rounded-lg bg-zinc-950/75 border border-white/[0.1] hover:border-sky-400/40 focus-within:border-sky-400/75 flex items-center gap-1.5 transition-colors">
+            <Search className="w-3.5 h-3.5 text-sky-400 shrink-0 pointer-events-none" />
+            <input
+              type="text"
+              value={textQuery}
+              disabled={!hasMedia || isTracking || isDownloadingModels}
+              onChange={(e) => setTextQuery(e.target.value)}
+              onKeyDown={(e) => e.stopPropagation()}
+              placeholder={t('mosaic.textSearchPlaceholder')}
+              className="flex-1 min-w-0 bg-transparent text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-40"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={!hasMedia || isTracking || isDownloadingModels}
+            title={textSearchReady ? t('mosaic.textSearchLabel') : t('mosaic.downloadTextSearch')}
+            className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-sky-500/20 border border-white/[0.1] hover:border-sky-400/50 text-sky-200 text-[11px] font-medium shrink-0 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {t('mosaic.textSearchBtn')}
+          </button>
+        </form>
+
+        {/* Secondary Action Buttons: AI Detect & Manual Box (identical non-scaling border-highlight hover) */}
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
             disabled={!hasMedia || isTracking || isDownloadingModels}
             onClick={onStartAiDetect}
-            className="h-9 px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.1] hover:border-cyan-400/55 text-zinc-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            className="h-8 px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.1] hover:border-cyan-400/55 text-zinc-100 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <ScanSearch className="w-4 h-4 text-cyan-400 shrink-0" />
+            <ScanSearch className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             <span className="truncate">{t('mosaic.aiDetect')}</span>
           </button>
           <button
             type="button"
             disabled={!hasMedia || isTracking || isDownloadingModels}
             onClick={onStartManualDraw}
-            className="h-9 px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.1] hover:border-emerald-400/55 text-zinc-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            className="h-8 px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.1] hover:border-emerald-400/55 text-zinc-100 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <SquareDashedMousePointer className="w-4 h-4 text-emerald-400 shrink-0" />
+            <SquareDashedMousePointer className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <span className="truncate">{t('mosaic.manualBox')}</span>
           </button>
         </div>
@@ -427,7 +490,12 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
                           : tr.style === 'blur'
                           ? t('mosaic.styleBlur')
                           : t('mosaic.styleSolid')}{' '}
-                        · {tr.shape === 'ellipse' ? t('mosaic.shapeEllipse') : t('mosaic.shapeRect')}
+                        ·{' '}
+                        {tr.shape === 'contour'
+                          ? t('mosaic.shapeContour')
+                          : tr.shape === 'ellipse'
+                          ? t('mosaic.shapeEllipse')
+                          : t('mosaic.shapeRect')}
                       </span>
                       <span>{t('mosaic.keyframesCount', { n: tr.keyframes.length })}</span>
                     </div>
@@ -490,29 +558,35 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
                   </div>
                 </div>
 
-                {/* Shape Picker */}
+                {/* Shape Picker (Contour / Rect / Ellipse) */}
                 <div className="space-y-1">
                   <div className="text-[10px] font-medium text-zinc-400">{t('mosaic.shapeLabel')}</div>
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className="grid grid-cols-3 gap-1">
                     {(
                       [
+                        ['contour', t('mosaic.shapeContour')],
                         ['rect', t('mosaic.shapeRect')],
                         ['ellipse', t('mosaic.shapeEllipse')],
                       ] as [MosaicShape, string][]
-                    ).map(([sh, lbl]) => (
-                      <button
-                        key={sh}
-                        type="button"
-                        onClick={() => onUpdateTrack(selectedTrack.id, { shape: sh })}
-                        className={`h-7 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
-                          selectedTrack.shape === sh
-                            ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
-                            : 'bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        {lbl}
-                      </button>
-                    ))}
+                    ).map(([sh, lbl]) => {
+                      const disabledContour = sh === 'contour' && !selectedHasMask;
+                      return (
+                        <button
+                          key={sh}
+                          type="button"
+                          disabled={disabledContour}
+                          title={disabledContour ? t('mosaic.contourNoMaskHint') : undefined}
+                          onClick={() => onUpdateTrack(selectedTrack.id, { shape: sh })}
+                          className={`h-7 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                            selectedTrack.shape === sh
+                              ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                              : 'bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 

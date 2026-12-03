@@ -16,7 +16,7 @@ use crate::mosaic::{
     TrackRequest, TrackResult,
 };
 
-type TractRunnable = Arc<dyn TractDynRunnable>;
+pub(crate) type TractRunnable = Arc<dyn TractDynRunnable>;
 
 static CACHED_DETECTOR: OnceLock<Mutex<Option<(PathBuf, TractRunnable)>>> = OnceLock::new();
 static CACHED_TRACKER: OnceLock<Mutex<Option<(PathBuf, TractRunnable)>>> = OnceLock::new();
@@ -43,7 +43,7 @@ fn set_active_ai_backend(name: &str) {
 
 /// Prepare an optimized `TypedModel` on Apple Metal GPU when available on macOS,
 /// falling back gracefully to CPU NEON/AVX SIMD if Metal preparation fails.
-fn prepare_runnable(model: TypedModel, prefer_metal: bool) -> Result<(TractRunnable, &'static str), String> {
+pub(crate) fn prepare_runnable(model: TypedModel, prefer_metal: bool) -> Result<(TractRunnable, &'static str), String> {
     #[cfg(target_os = "macos")]
     if prefer_metal {
         // Touch `tract_metal` directly so the linker keeps its `register_runtime!` inventory entry.
@@ -205,8 +205,8 @@ pub fn validate_onnx_model(model_kind: &str, path: &Path) -> Result<(), String> 
 }
 
 pub struct AiTrackerState {
-    cancel_flag: Arc<AtomicBool>,
-    active_pid: Arc<Mutex<Option<u32>>>,
+    pub(crate) cancel_flag: Arc<AtomicBool>,
+    pub(crate) active_pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl AiTrackerState {
@@ -225,7 +225,7 @@ impl AiTrackerState {
     }
 }
 
-fn kill_pid(pid: u32) {
+pub(crate) fn kill_pid(pid: u32) {
     #[cfg(unix)]
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGKILL);
@@ -989,12 +989,12 @@ fn crop_resize_imagenet(
 // Fast Scene-Cut Signature (64-bin RGB histogram + 16x9 luma grid)
 // ---------------------------------------------------------------------------
 
-struct FrameSignature {
+pub(crate) struct FrameSignature {
     hist: [f32; 64],
     luma: [f32; 144],
 }
 
-fn compute_frame_signature(rgb: &[u8], w: usize, h: usize) -> FrameSignature {
+pub(crate) fn compute_frame_signature(rgb: &[u8], w: usize, h: usize) -> FrameSignature {
     let mut hist = [0.0_f32; 64];
     let step_x = (w / 64).max(1);
     let step_y = (h / 36).max(1);
@@ -1034,7 +1034,7 @@ fn compute_frame_signature(rgb: &[u8], w: usize, h: usize) -> FrameSignature {
     FrameSignature { hist, luma }
 }
 
-fn is_scene_cut(prev: &FrameSignature, cur: &FrameSignature, strict: bool) -> bool {
+pub(crate) fn is_scene_cut(prev: &FrameSignature, cur: &FrameSignature, strict: bool) -> bool {
     let mut hist_l1 = 0.0_f32;
     for i in 0..64 {
         hist_l1 += (prev.hist[i] - cur.hist[i]).abs();
@@ -1063,7 +1063,7 @@ fn compute_working_dims(video_w: u32, video_h: u32, max_work_w: u32) -> (usize, 
 
 /// Decode a finite segment `[start_sec, start_sec + dur_sec]` into raw RGB24 frames of `(work_w, work_h)` at `fps`
 /// using two-stage accurate seeking so chunk boundaries align cleanly with zero keyframe jump.
-async fn decode_rgb_chunk(
+pub(crate) async fn decode_rgb_chunk(
     ffmpeg: &Path,
     input_path: &str,
     start_sec: f64,
@@ -1350,6 +1350,9 @@ pub async fn track_object(
                 h: init_box.h,
                 confidence: 1.0,
                 is_manual: true,
+                mask_w: None,
+                mask_h: None,
+                mask_bits: None,
             });
             fwd_idx += 1;
             continue;
@@ -1420,6 +1423,9 @@ pub async fn track_object(
                     h: last.h,
                     confidence: score,
                     is_manual: false,
+                    mask_w: None,
+                    mask_h: None,
+                    mask_bits: None,
                 });
             }
         } else {
@@ -1432,6 +1438,9 @@ pub async fn track_object(
                 h: box_norm.h,
                 confidence: score,
                 is_manual: false,
+                mask_w: None,
+                mask_h: None,
+                mask_bits: None,
             });
         }
 
@@ -1627,6 +1636,9 @@ pub async fn track_object(
                                 h: last.h,
                                 confidence: score.min(bwd_score_thresh - 0.01),
                                 is_manual: false,
+                                mask_w: None,
+                                mask_h: None,
+                                mask_bits: None,
                             });
                         }
                     } else {
@@ -1640,6 +1652,9 @@ pub async fn track_object(
                             h: box_norm.h,
                             confidence: score,
                             is_manual: false,
+                            mask_w: None,
+                            mask_h: None,
+                            mask_bits: None,
                         });
                         if detector_plan.is_none() || target_class_id.is_none() {
                             last_verified_bwd_len = backward_kfs.len();

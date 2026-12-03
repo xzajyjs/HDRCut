@@ -29,7 +29,9 @@ const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 const GL_VIEWPORT: u32 = 0x0BA2;
 const GL_RGBA16F: c_int = 0x881A;
 const GL_RGBA8: c_int = 0x8058;
+const GL_R8: c_int = 0x8229;
 const GL_RGBA: u32 = 0x1908;
+const GL_RED: u32 = 0x1903;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_HALF_FLOAT: u32 = 0x140B;
 const GL_FRAMEBUFFER: u32 = 0x8D40;
@@ -38,6 +40,7 @@ const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 const GL_TEXTURE_2D: u32 = 0x0DE1;
 const GL_TEXTURE0: u32 = 0x84C0;
 const GL_TEXTURE1: u32 = 0x84C1;
+const GL_TEXTURE2: u32 = 0x84C2;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_TEXTURE_WRAP_S: u32 = 0x2802;
@@ -54,8 +57,9 @@ const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_DEPTH_TEST: u32 = 0x0B71;
 
 pub const MAX_LIVE_MOSAICS: usize = 16;
+const MASK_TEX_SIDE: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LiveMosaicBox {
     /// Top-down normalized FBO coords [0..1]
     pub x1: f32,
@@ -64,7 +68,7 @@ pub struct LiveMosaicBox {
     pub y2: f32,
     /// 0 = pixelate, 1 = blur, 2 = solid
     pub style: i32,
-    /// 0 = rect, 1 = ellipse
+    /// 0 = rect, 1 = ellipse, 2 = contour (SAM 2.1 pixel silhouette)
     pub shape: i32,
     /// 0.0 .. 1.0
     pub intensity: f32,
@@ -76,6 +80,8 @@ pub struct LiveMosaicBox {
     pub b: f32,
     /// 1 if selected in inspector
     pub selected: i32,
+    /// Optional 64×64 (4096-byte) u8 silhouette alpha mask for `shape == 2`
+    pub mask_alpha: Option<Vec<u8>>,
 }
 
 #[link(name = "OpenGL", kind = "framework")]
@@ -197,21 +203,47 @@ void main() {\n\
     fragColor = acc / wsum;\n\
 }\n\0";
 
-// Pass 2: Composite real GPU Pixelation, Vertical Gaussian Blur (625-tap separable 2D!), Solid & Feather
+// Pass 2: Composite real GPU Pixelation, Vertical Gaussian Blur (625-tap separable 2D!), Solid,
+// Ellipse, Rect, AND Pixel-Accurate SAM 2.1 Contour Silhouette Masks + Feathering!
 const FS_COMPOSITE: &str = "#version 150 core\n\
 in vec2 vUv;\n\
 out vec4 fragColor;\n\
 uniform sampler2D uSrc;\n\
 uniform sampler2D uTmp;\n\
+uniform sampler2D uMaskTex;\n\
 uniform vec2 uRes;\n\
 uniform int uCount;\n\
 uniform vec4 uRects[16];\n\
 uniform vec4 uParams[16];\n\
 uniform vec4 uColors[16];\n\
-float shapeAlpha(vec2 p, vec4 r, int isEllipse, float feather) {\n\
+float sampleContour(int slot, vec2 localUv, float feather) {\n\
+    float u = clamp(localUv.x, 0.0, 1.0);\n\
+    float v = clamp(localUv.y, 0.0, 1.0);\n\
+    float slotH = 1.0 / 16.0;\n\
+    float baseV = float(slot) * slotH;\n\
+    float tv = baseV + (0.5 / 64.0 + v * (63.0 / 64.0)) * slotH;\n\
+    float m = texture(uMaskTex, vec2(u, tv)).r;\n\
+    if (feather > 0.05) {\n\
+        float du = feather * 0.045;\n\
+        float dv = feather * 0.045 * slotH;\n\
+        float sum = m * 2.0\n\
+            + texture(uMaskTex, vec2(clamp(u - du, 0.0, 1.0), tv)).r\n\
+            + texture(uMaskTex, vec2(clamp(u + du, 0.0, 1.0), tv)).r\n\
+            + texture(uMaskTex, vec2(u, clamp(tv - dv, baseV + 0.0005, baseV + slotH - 0.0005))).r\n\
+            + texture(uMaskTex, vec2(u, clamp(tv + dv, baseV + 0.0005, baseV + slotH - 0.0005))).r;\n\
+        m = sum / 6.0;\n\
+    }\n\
+    float edge = clamp(0.08 + feather * 0.42, 0.06, 0.49);\n\
+    return smoothstep(0.5 - edge, 0.5 + edge, m);\n\
+}\n\
+float shapeAlpha(vec2 p, vec4 r, int shape, float feather, int slot) {\n\
     float rw = max(r.z - r.x, 0.0001);\n\
     float rh = max(r.w - r.y, 0.0001);\n\
-    if (isEllipse == 1) {\n\
+    if (shape == 2) {\n\
+        if (p.x < r.x || p.x > r.z || p.y < r.y || p.y > r.w) return 0.0;\n\
+        vec2 localUv = vec2((p.x - r.x) / rw, (p.y - r.y) / rh);\n\
+        return sampleContour(slot, localUv, feather);\n\
+    } else if (shape == 1) {\n\
         vec2 c = vec2(r.x + r.z, r.y + r.w) * 0.5;\n\
         vec2 d = (p - c) / (vec2(rw, rh) * 0.5);\n\
         float dist = length(d);\n\
@@ -227,9 +259,19 @@ float shapeAlpha(vec2 p, vec4 r, int isEllipse, float feather) {\n\
         return smoothstep(0.0, max(fNorm, 0.0001), dEdge);\n\
     }\n\
 }\n\
-float borderMask(vec2 p, vec4 r, int isEllipse) {\n\
+float borderMask(vec2 p, vec4 r, int shape, int slot) {\n\
     vec2 px = 2.0 / max(uRes, vec2(1.0));\n\
-    if (isEllipse == 1) {\n\
+    if (shape == 2) {\n\
+        if (p.x < r.x || p.x > r.z || p.y < r.y || p.y > r.w) return 0.0;\n\
+        float rw = max(r.z - r.x, 0.0001);\n\
+        float rh = max(r.w - r.y, 0.0001);\n\
+        vec2 localUv = vec2((p.x - r.x) / rw, (p.y - r.y) / rh);\n\
+        float c = sampleContour(slot, localUv, 0.0);\n\
+        float cx = sampleContour(slot, localUv + vec2(px.x / rw, 0.0), 0.0);\n\
+        float cy = sampleContour(slot, localUv + vec2(0.0, px.y / rh), 0.0);\n\
+        float g = abs(c - cx) + abs(c - cy);\n\
+        return g > 0.35 ? 1.0 : 0.0;\n\
+    } else if (shape == 1) {\n\
         vec2 c = vec2(r.x + r.z, r.y + r.w) * 0.5;\n\
         vec2 rad = max(vec2(r.z - r.x, r.w - r.y) * 0.5, vec2(0.0001));\n\
         float dist = length((p - c) / rad);\n\
@@ -248,10 +290,10 @@ void main() {\n\
     for (int i = 0; i < uCount; i++) {\n\
         vec4 r = uRects[i];\n\
         int style = int(uParams[i].x + 0.5);\n\
-        int isEllipse = int(uParams[i].y + 0.5);\n\
+        int shape = int(uParams[i].y + 0.5);\n\
         float intensity = clamp(uParams[i].z, 0.0, 1.0);\n\
         float feather = clamp(uParams[i].w, 0.0, 1.0);\n\
-        float a = shapeAlpha(p, r, isEllipse, feather);\n\
+        float a = shapeAlpha(p, r, shape, feather, i);\n\
         if (a > 0.001) {\n\
             if (style == 2) {\n\
                 col.rgb = mix(col.rgb, uColors[i].rgb, a);\n\
@@ -276,7 +318,7 @@ void main() {\n\
                 col.rgb = mix(col.rgb, pix, a);\n\
             }\n\
         }\n\
-        if (uColors[i].a > 0.5 && borderMask(p, r, isEllipse) > 0.5) {\n\
+        if (uColors[i].a > 0.5 && borderMask(p, r, shape, i) > 0.5) {\n\
             col.rgb = mix(col.rgb, vec3(0.13, 0.83, 0.93), 0.85);\n\
         }\n\
     }\n\
@@ -291,6 +333,7 @@ struct GlMosaicPost {
     tex_src: u32,
     fbo_tmp: u32,
     tex_tmp: u32,
+    tex_mask: u32,
     tex_w: i32,
     tex_h: i32,
     is_float: bool,
@@ -349,8 +392,28 @@ impl GlMosaicPost {
         glGenFramebuffers(1, &mut fbo_tmp);
         let mut tex_src = 0u32;
         let mut tex_tmp = 0u32;
+        let mut tex_mask = 0u32;
         glGenTextures(1, &mut tex_src);
         glGenTextures(1, &mut tex_tmp);
+        glGenTextures(1, &mut tex_mask);
+        glBindTexture(GL_TEXTURE_2D, tex_mask);
+        let init_zero = vec![255u8; MASK_TEX_SIDE * MASK_TEX_SIDE * MAX_LIVE_MOSAICS];
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_R8,
+            MASK_TEX_SIDE as i32,
+            (MASK_TEX_SIDE * MAX_LIVE_MOSAICS) as i32,
+            0,
+            GL_RED,
+            GL_UNSIGNED_BYTE,
+            init_zero.as_ptr() as *const c_void,
+        );
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
         Self {
             vao,
             prog_hblur,
@@ -359,6 +422,7 @@ impl GlMosaicPost {
             tex_src,
             fbo_tmp,
             tex_tmp,
+            tex_mask,
             tex_w: 0,
             tex_h: 0,
             is_float,
@@ -375,6 +439,7 @@ impl GlMosaicPost {
             tex_src: 0,
             fbo_tmp: 0,
             tex_tmp: 0,
+            tex_mask: 0,
             tex_w: 0,
             tex_h: 0,
             is_float: false,
@@ -429,6 +494,7 @@ impl GlMosaicPost {
         let mut params = [0.0f32; MAX_LIVE_MOSAICS * 4];
         let mut colors = [0.0f32; MAX_LIVE_MOSAICS * 4];
         let mut has_blur = false;
+        let mut has_contour = false;
 
         for (i, b) in boxes.iter().take(count).enumerate() {
             rects[i * 4] = b.x1;
@@ -436,7 +502,20 @@ impl GlMosaicPost {
             rects[i * 4 + 2] = b.x2;
             rects[i * 4 + 3] = b.y2;
             params[i * 4] = b.style as f32;
-            params[i * 4 + 1] = b.shape as f32;
+            let eff_shape = if b.shape == 2
+                && b.mask_alpha
+                    .as_ref()
+                    .map(|m| m.len() == MASK_TEX_SIDE * MASK_TEX_SIDE)
+                    .unwrap_or(false)
+            {
+                has_contour = true;
+                2
+            } else if b.shape == 1 {
+                1
+            } else {
+                0
+            };
+            params[i * 4 + 1] = eff_shape as f32;
             params[i * 4 + 2] = b.intensity;
             params[i * 4 + 3] = b.feather;
             colors[i * 4] = b.r;
@@ -446,6 +525,32 @@ impl GlMosaicPost {
             if b.style == 1 {
                 has_blur = true;
             }
+        }
+
+        // Upload compact 64×(64*16) silhouette mask atlas when any active box uses SAM 2.1 contour mode
+        if has_contour && self.tex_mask != 0 {
+            let slot_len = MASK_TEX_SIDE * MASK_TEX_SIDE;
+            let mut atlas = vec![0u8; slot_len * MAX_LIVE_MOSAICS];
+            for (i, b) in boxes.iter().take(count).enumerate() {
+                if let Some(ref m) = b.mask_alpha {
+                    if m.len() == slot_len {
+                        atlas[i * slot_len..(i + 1) * slot_len].copy_from_slice(m);
+                    }
+                }
+            }
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, self.tex_mask);
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                GL_R8,
+                MASK_TEX_SIDE as i32,
+                (MASK_TEX_SIDE * MAX_LIVE_MOSAICS) as i32,
+                0,
+                GL_RED,
+                GL_UNSIGNED_BYTE,
+                atlas.as_ptr() as *const c_void,
+            );
         }
 
         glDisable(GL_BLEND);
@@ -493,8 +598,11 @@ impl GlMosaicPost {
             GL_TEXTURE_2D,
             if has_blur { self.tex_tmp } else { self.tex_src },
         );
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, self.tex_mask);
         glUniform1i(glGetUniformLocation(self.prog_comp, c"uSrc".as_ptr()), 0);
         glUniform1i(glGetUniformLocation(self.prog_comp, c"uTmp".as_ptr()), 1);
+        glUniform1i(glGetUniformLocation(self.prog_comp, c"uMaskTex".as_ptr()), 2);
         glUniform2f(
             glGetUniformLocation(self.prog_comp, c"uRes".as_ptr()),
             w as f32,
@@ -522,6 +630,8 @@ impl GlMosaicPost {
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         // Restore clean GL state
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, 0);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, 0);
         glActiveTexture(GL_TEXTURE0);
@@ -549,6 +659,9 @@ impl GlMosaicPost {
         }
         if self.tex_tmp != 0 {
             glDeleteTextures(1, &self.tex_tmp);
+        }
+        if self.tex_mask != 0 {
+            glDeleteTextures(1, &self.tex_mask);
         }
         if self.vao != 0 {
             glDeleteVertexArrays(1, &self.vao);
