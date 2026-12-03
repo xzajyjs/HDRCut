@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, WebviewWindow};
 
 use crate::mpv_ffi::{
-    LibMpv, MpvEventProperty, MpvHandle, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
-    MPV_EVENT_NONE, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_INT64,
+    LibMpv, MpvEventEndFile, MpvEventProperty, MpvHandle, MPV_END_FILE_REASON_ERROR,
+    MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE, MPV_EVENT_PROPERTY_CHANGE,
+    MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64,
 };
 
 #[cfg(target_os = "macos")]
@@ -441,13 +441,28 @@ struct MpvCore {
 unsafe impl Send for MpvCore {}
 unsafe impl Sync for MpvCore {}
 
+#[derive(Clone, Copy, Debug)]
+struct SavedBounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    viewport_height: f64,
+    scale_factor: f64,
+    visible: bool,
+}
+
 pub struct MpvPlayer {
+    init_lock: Mutex<()>,
     core: Mutex<Option<MpvCore>>,
+    last_bounds: Mutex<Option<SavedBounds>>,
     aux_audios: Arc<Mutex<Vec<AuxAudioCore>>>,
     audio_spec: Arc<Mutex<AudioPlaybackSpec>>,
     main_muted: Arc<AtomicBool>,
     last_state: Arc<Mutex<PlayerStateEvent>>,
     file_loaded_seq: Arc<AtomicU64>,
+    file_end_seq: Arc<AtomicU64>,
+    last_load_error: Arc<Mutex<Option<String>>>,
     mosaic_tracks: Arc<Mutex<Vec<crate::mosaic::MosaicTrack>>>,
     selected_mosaic_id: Arc<Mutex<Option<String>>>,
 }
@@ -515,7 +530,9 @@ pub fn build_mpv_timeline_uri(segments: &[TimelinePlaySegment]) -> Option<String
 impl MpvPlayer {
     pub fn new() -> Self {
         Self {
+            init_lock: Mutex::new(()),
             core: Mutex::new(None),
+            last_bounds: Mutex::new(None),
             aux_audios: Arc::new(Mutex::new(Vec::new())),
             audio_spec: Arc::new(Mutex::new(AudioPlaybackSpec::default())),
             main_muted: Arc::new(AtomicBool::new(false)),
@@ -531,6 +548,8 @@ impl MpvPlayer {
                 hdr_passthrough: true,
             })),
             file_loaded_seq: Arc::new(AtomicU64::new(0)),
+            file_end_seq: Arc::new(AtomicU64::new(0)),
+            last_load_error: Arc::new(Mutex::new(None)),
             mosaic_tracks: Arc::new(Mutex::new(Vec::new())),
             selected_mosaic_id: Arc::new(Mutex::new(None)),
         }
@@ -543,6 +562,7 @@ impl MpvPlayer {
         app: &AppHandle,
         window: &WebviewWindow,
     ) -> Result<String, String> {
+        let _init_guard = self.init_lock.lock();
         {
             let guard = self.core.lock();
             if let Some(c) = guard.as_ref() {
@@ -602,6 +622,8 @@ impl MpvPlayer {
             shutdown.clone(),
             self.last_state.clone(),
             self.file_loaded_seq.clone(),
+            self.file_end_seq.clone(),
+            self.last_load_error.clone(),
             self.audio_spec.clone(),
             self.aux_audios.clone(),
             self.main_muted.clone(),
@@ -611,18 +633,25 @@ impl MpvPlayer {
             mac_renderer.clone(),
         );
 
-        let mut guard = self.core.lock();
-        *guard = Some(MpvCore {
-            lib,
-            handle,
-            #[cfg(target_os = "macos")]
-            mac_renderer,
-            #[cfg(not(target_os = "macos"))]
-            view,
-            shutdown,
-            current_hdr_kind: Mutex::new(None),
-            applied_main_af: Mutex::new(String::new()),
-        });
+        {
+            let mut guard = self.core.lock();
+            *guard = Some(MpvCore {
+                lib,
+                handle,
+                #[cfg(target_os = "macos")]
+                mac_renderer,
+                #[cfg(not(target_os = "macos"))]
+                view,
+                shutdown,
+                current_hdr_kind: Mutex::new(None),
+                applied_main_af: Mutex::new(String::new()),
+            });
+        }
+
+        // Replay any early viewport bounds captured before player_init completed
+        if let Some(b) = *self.last_bounds.lock() {
+            self.apply_saved_bounds(window, b);
+        }
 
         Ok(loaded_path)
     }
@@ -664,6 +693,41 @@ impl MpvPlayer {
         }
     }
 
+    fn apply_saved_bounds(&self, window: &WebviewWindow, b: SavedBounds) {
+        #[cfg(target_os = "macos")]
+        {
+            let renderer = {
+                let guard = self.core.lock();
+                guard.as_ref().map(|c| c.mac_renderer.clone())
+            };
+            if let Some(r) = renderer {
+                r.set_bounds(
+                    window,
+                    b.x,
+                    b.y,
+                    b.width,
+                    b.height,
+                    b.viewport_height,
+                    b.scale_factor,
+                    b.visible,
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = b.viewport_height;
+            let view = {
+                let guard = self.core.lock();
+                guard.as_ref().map(|c| c.view.clone())
+            };
+            if let Some(v) = view {
+                let _ = window.run_on_main_thread(move || {
+                    v.set_bounds(b.x, b.y, b.width, b.height, b.scale_factor, b.visible);
+                });
+            }
+        }
+    }
+
     pub fn set_bounds(
         &self,
         window: &WebviewWindow,
@@ -675,38 +739,17 @@ impl MpvPlayer {
         scale_factor: f64,
         visible: bool,
     ) {
-        #[cfg(target_os = "macos")]
-        {
-            let renderer = {
-                let guard = self.core.lock();
-                guard.as_ref().map(|c| c.mac_renderer.clone())
-            };
-            if let Some(r) = renderer {
-                r.set_bounds(
-                    window,
-                    x,
-                    y,
-                    width,
-                    height,
-                    viewport_height,
-                    scale_factor,
-                    visible,
-                );
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = viewport_height;
-            let view = {
-                let guard = self.core.lock();
-                guard.as_ref().map(|c| c.view.clone())
-            };
-            if let Some(v) = view {
-                let _ = window.run_on_main_thread(move || {
-                    v.set_bounds(x, y, width, height, scale_factor, visible);
-                });
-            }
-        }
+        let saved = SavedBounds {
+            x,
+            y,
+            width,
+            height,
+            viewport_height,
+            scale_factor,
+            visible,
+        };
+        *self.last_bounds.lock() = Some(saved);
+        self.apply_saved_bounds(window, saved);
     }
 
     pub fn load_timeline(
@@ -751,6 +794,8 @@ impl MpvPlayer {
         self.main_muted.store(false, Ordering::SeqCst);
 
         let before_seq = self.file_loaded_seq.load(Ordering::SeqCst);
+        let before_end_seq = self.file_end_seq.load(Ordering::SeqCst);
+        *self.last_load_error.lock() = None;
         {
             let guard = self.core.lock();
             let core = guard.as_ref().ok_or("播放器尚未初始化")?;
@@ -787,11 +832,30 @@ impl MpvPlayer {
                 .run_command_async(core.handle, &["loadfile", path, "replace"])?;
         }
 
-        for _ in 0..120 {
+        for _ in 0..150 {
             if self.file_loaded_seq.load(Ordering::SeqCst) > before_seq {
                 break;
             }
+            if self.file_end_seq.load(Ordering::SeqCst) > before_end_seq {
+                if let Some(err) = self.last_load_error.lock().clone() {
+                    return Err(format!("libmpv 打开视频失败: {err}"));
+                }
+            }
             std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Re-assert native surface bounds & force a fresh macOS CAOpenGLLayer paint right after load
+        if let Some(b) = *self.last_bounds.lock() {
+            if b.visible {
+                self.apply_saved_bounds(window, b);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let renderer = self.core.lock().as_ref().map(|c| c.mac_renderer.clone());
+            if let Some(r) = renderer {
+                r.request_redraw();
+            }
         }
         Ok(())
     }
@@ -799,6 +863,9 @@ impl MpvPlayer {
     pub fn stop_and_hide(&self, window: &WebviewWindow) -> Result<(), String> {
         for aux in self.aux_audios.lock().iter_mut() {
             aux.stop();
+        }
+        if let Some(ref mut b) = *self.last_bounds.lock() {
+            b.visible = false;
         }
         let guard = self.core.lock();
         if let Some(core) = guard.as_ref() {
@@ -1301,8 +1368,7 @@ fn init_mpv_instance_macos(lib: &LibMpv) -> Result<MpvHandle, String> {
     let _ = lib.set_option_str(handle, "sub-auto", "no");
     let _ = lib.set_option_str(handle, "audio-file-auto", "no");
     let _ = lib.set_option_str(handle, "video-sync", "audio");
-    let _ = lib.set_option_str(handle, "gapless-audio", "yes");
-    let _ = lib.set_option_str(handle, "prefetch-playlist", "yes");
+    let _ = lib.set_option_str(handle, "gapless-audio", "weak");
     let _ = lib.set_option_str(handle, "tone-mapping", "spline");
     let _ = lib.set_option_str(handle, "hdr-compute-peak", "yes");
 
@@ -1341,8 +1407,7 @@ fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle, String> {
     let _ = lib.set_option_str(handle, "sub-auto", "no");
     let _ = lib.set_option_str(handle, "audio-file-auto", "no");
     let _ = lib.set_option_str(handle, "video-sync", "audio");
-    let _ = lib.set_option_str(handle, "gapless-audio", "yes");
-    let _ = lib.set_option_str(handle, "prefetch-playlist", "yes");
+    let _ = lib.set_option_str(handle, "gapless-audio", "weak");
 
     let _ = lib.set_option_str(handle, "vo", "gpu-next");
     let _ = lib.set_option_str(handle, "gpu-api", "d3d11");
@@ -1618,6 +1683,8 @@ fn spawn_event_loop(
     shutdown: Arc<AtomicBool>,
     state: Arc<Mutex<PlayerStateEvent>>,
     file_loaded_seq: Arc<AtomicU64>,
+    file_end_seq: Arc<AtomicU64>,
+    last_load_error: Arc<Mutex<Option<String>>>,
     audio_spec: Arc<Mutex<AudioPlaybackSpec>>,
     aux_audios: Arc<Mutex<Vec<AuxAudioCore>>>,
     main_muted: Arc<AtomicBool>,
@@ -1650,10 +1717,24 @@ fn spawn_event_loop(
                 }
                 MPV_EVENT_FILE_LOADED => {
                     file_loaded_seq.fetch_add(1, Ordering::SeqCst);
+                    #[cfg(target_os = "macos")]
+                    mac_renderer.request_redraw();
                     let _ = app.emit("mpv-file-loaded", ());
                     dirty = true;
                 }
                 MPV_EVENT_END_FILE => {
+                    if !ev.data.is_null() {
+                        let ef = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                        if ef.reason == MPV_END_FILE_REASON_ERROR {
+                            let msg = if ef.error < 0 {
+                                lib.err_to_string(ef.error)
+                            } else {
+                                "未知解码/打开错误".to_string()
+                            };
+                            *last_load_error.lock() = Some(msg);
+                        }
+                    }
+                    file_end_seq.fetch_add(1, Ordering::SeqCst);
                     for aux in aux_audios.lock().iter_mut() {
                         aux.pause_and_mute();
                     }

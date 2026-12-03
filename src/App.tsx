@@ -227,7 +227,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '2.5.2';
+const APP_VERSION = '2.5.3';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -512,6 +512,7 @@ export function App() {
   tabsRef.current = tabs;
   const activeTabIdRef = useRef(effectiveActiveTabId);
   activeTabIdRef.current = effectiveActiveTabId;
+  const [viewportSyncRev, setViewportSyncRev] = useState(0);
   const switchGuardUntilRef = useRef(0);
 
   // Global Undo / Redo history stacks (covers all tabs, cuts, audio, subtitles, project loads)
@@ -768,6 +769,7 @@ export function App() {
         startTime: tab.playerState.time_pos > 0.05 ? tab.playerState.time_pos : null,
         startPaused: true,
       });
+      setViewportSyncRev((n) => n + 1);
 
       // Re-attach external audio & subtitle files and capture exact libmpv-assigned IDs
       const newAidMap = new Map<string, number>();
@@ -1632,6 +1634,7 @@ export function App() {
     setTabs((prev) => [...prev, fresh]);
     setActiveTabId(fresh.id);
     activeTabIdRef.current = fresh.id;
+    loadedTimelineSigRef.current = '';
     switchGuardUntilRef.current = performance.now() + 350;
     await invoke('player_stop').catch(() => {});
   }, [handleSkimEnd, recordHistory, updateActiveTab]);
@@ -1655,6 +1658,7 @@ export function App() {
         setTabs([fresh]);
         setActiveTabId(fresh.id);
         activeTabIdRef.current = fresh.id;
+        loadedTimelineSigRef.current = '';
         switchGuardUntilRef.current = performance.now() + 350;
         await invoke('player_stop').catch(() => {});
         return;
@@ -1813,10 +1817,12 @@ export function App() {
               startTime: null,
               startPaused: true,
             });
+            setViewportSyncRev((n) => n + 1);
             setSelectedTimelineItem(null);
             setTimelineTool('select');
             await invoke('player_set_subtitle_track', { sid: initialSid }).catch(() => {});
           } catch (err) {
+            loadedTimelineSigRef.current = '';
             updateTab(targetTabId, (prev) => ({
               ...prev,
               playerError: t('msg.playerInitFail', { err: String(err) }),
@@ -1839,6 +1845,7 @@ export function App() {
     if (!cur?.media) return;
     handleSkimEnd(false);
     recordHistory();
+    loadedTimelineSigRef.current = '';
     try {
       await invoke('player_stop');
     } catch {
@@ -2259,15 +2266,22 @@ export function App() {
         startPaused,
       })
         .then(() => {
+          setViewportSyncRev((n) => n + 1);
           if (curTab.playerState.sid > 0) {
             invoke('player_set_subtitle_track', { sid: curTab.playerState.sid }).catch(() => {});
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          loadedTimelineSigRef.current = '';
+          updateTab(curTab.id, (prev) => ({
+            ...prev,
+            playerError: t('msg.playerInitFail', { err: String(err) }),
+          }));
+        });
     }, 140);
 
     return () => window.clearTimeout(timer);
-  }, [isNativeReady, media, activeTab.id, mergedPlaySegments, playbackTimelineSig]);
+  }, [isNativeReady, media, activeTab.id, mergedPlaySegments, playbackTimelineSig, t, updateTab]);
 
   // Sync active tab's dynamic mosaic tracks to native libmpv GPU OSD preview
   useEffect(() => {
@@ -5106,6 +5120,7 @@ export function App() {
           <VideoViewport
             media={media}
             isNativeReady={isNativeReady}
+            syncRevision={viewportSyncRev}
             hideNativeView={
               showDetails ||
               needsLanguageSetup ||

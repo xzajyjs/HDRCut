@@ -7,6 +7,24 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.5.3] - 2026-12-03
+
+### English
+- **Fixed: Preview Viewport Stuck on `"正在由原生 libmpv HDR 引擎渲染画面..."` After Importing a Video**:
+  - Fixed a macOS Core Animation / `CAOpenGLLayer` startup race in `mpv_mac_gl.rs` where `main_thread_redraw_trampoline` consumed `MPV_RENDER_UPDATE_FRAME` while the native child `NSView` was still hidden (`isHidden == YES`), causing macOS to drop the initial paused video frame draw pass.
+  - Added deferred redraw & z-order reinforcement when transitioning the native macOS video view from hidden to visible (`set_bounds`), plus `MacEmbeddedRenderer::request_redraw()` triggered immediately on `MPV_EVENT_FILE_LOADED` and after `load_file`.
+  - Persisted early `player_set_bounds` calls in `MpvPlayer` (replayed automatically once `ensure_initialized` and `load_file` complete), serialized `ensure_initialized` to prevent duplicate native view races, switched `gapless-audio` from `yes` to `weak` (and removed unnecessary `prefetch-playlist`) to avoid audio-init stalls on certain multi-channel codecs while keeping 0ms EDL splice playback, and surfaced real `MPV_END_FILE_REASON_ERROR` diagnostics instead of silently stalling.
+  - Wired `VideoViewport` to re-sync bounds on `mpv-file-loaded` and explicit load revisions, and cleared cached timeline signatures when closing/resetting tabs.
+
+### 中文
+- **修复：导入视频后预览框长时间卡在「正在由原生 libmpv HDR 引擎渲染画面…」无法出画**：
+  - 修复 macOS `CAOpenGLLayer` 首帧竞态：`mpv_mac_gl.rs` 的 `main_thread_redraw_trampoline` 在原生 `NSView` 仍处于隐藏状态（`isHidden == YES`）时提前消费了 `MPV_RENDER_UPDATE_FRAME`，导致 Core Animation 忽略首帧重绘；现改为隐藏期间不消费待绘标志，并在视图从隐藏切至可见时重新置顶于 `WKWebView` 之上并强制触发一次异步重绘。
+  - 在 `MpvPlayer` 中持久化并自动回放初始化前到达的视口 `last_bounds`，加锁串行化 `ensure_initialized` 防止并发创建重影视图，并在 `load_file` 完成与 `MPV_EVENT_FILE_LOADED` 到达时主动触发 `request_redraw()`。
+  - 将 `gapless-audio` 调整为 `weak` 并移除多余的 `prefetch-playlist`，在保持多段 `edl://` 无缝拼接的同时避免部分多声道编码音频管线首帧阻塞；同时捕获并透传 `MPV_END_FILE_REASON_ERROR` 错误，不再静默卡死在占位文案。
+  - 增强 `VideoViewport`：监听 `mpv-file-loaded` 事件及加载版本号自动复核原生视口坐标，并在关闭视频/新建标签页时重置时间轴签名缓存。
+
+---
+
 ## [2.5.2] - 2026-12-03
 
 ### English

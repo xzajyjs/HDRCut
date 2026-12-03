@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { Film, FolderOpen, FolderKanban, Sparkles, ShieldCheck, Layers } from 'lucide-react';
 import type { MediaInfo } from '../types/media';
 import { useI18n } from '../i18n';
@@ -9,6 +10,7 @@ interface VideoViewportProps {
   isNativeReady: boolean;
   hideNativeView: boolean;
   isDraggingFile: boolean;
+  syncRevision?: number;
   errorMsg: string | null;
   overlayNode?: React.ReactNode;
   onImportVideo: () => void;
@@ -27,6 +29,7 @@ export const VideoViewport: React.FC<VideoViewportProps> = ({
   isNativeReady,
   hideNativeView,
   isDraggingFile,
+  syncRevision = 0,
   errorMsg,
   overlayNode,
   onImportVideo,
@@ -41,41 +44,63 @@ export const VideoViewport: React.FC<VideoViewportProps> = ({
     if (!el) return;
 
     let rafId = 0;
+    let settleTimer = 0;
+    const pushBounds = () => {
+      if (!containerRef.current) return;
+      const rect = containerRef.current.getBoundingClientRect();
+      const visible =
+        Boolean(media) && isNativeReady && !hideNativeView && rect.width > 4 && rect.height > 4;
+      // Inset by 4px while dragging a file so the glowing blue perimeter halo stays clearly visible around live video
+      const inset = isDraggingFile ? 4 : 0;
+      invoke('player_set_bounds', {
+        x: rect.left + inset,
+        y: rect.top + inset,
+        width: Math.max(0, rect.width - inset * 2),
+        height: Math.max(0, rect.height - inset * 2),
+        viewportHeight: window.innerHeight,
+        scaleFactor: window.devicePixelRatio || 1,
+        visible,
+      }).catch(() => {});
+    };
+
     const syncBounds = () => {
       cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        if (!containerRef.current) return;
-        const rect = containerRef.current.getBoundingClientRect();
-        const visible =
-          Boolean(media) && isNativeReady && !hideNativeView && rect.width > 4 && rect.height > 4;
-        // Inset by 4px while dragging a file so the glowing blue perimeter halo stays clearly visible around live video
-        const inset = isDraggingFile ? 4 : 0;
-        invoke('player_set_bounds', {
-          x: rect.left + inset,
-          y: rect.top + inset,
-          width: Math.max(0, rect.width - inset * 2),
-          height: Math.max(0, rect.height - inset * 2),
-          viewportHeight: window.innerHeight,
-          scaleFactor: window.devicePixelRatio || 1,
-          visible,
-        }).catch(() => {});
-      });
+      rafId = requestAnimationFrame(pushBounds);
     };
 
     syncBounds();
+    if (media && isNativeReady && !hideNativeView) {
+      settleTimer = window.setTimeout(syncBounds, 80);
+    }
 
     const ro = new ResizeObserver(syncBounds);
     ro.observe(el);
     window.addEventListener('resize', syncBounds);
     window.addEventListener('scroll', syncBounds, true);
 
+    let disposed = false;
+    let unlistenLoaded: (() => void) | null = null;
+    listen('mpv-file-loaded', () => {
+      if (!disposed) {
+        syncBounds();
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenLoaded = fn;
+      })
+      .catch(() => {});
+
     return () => {
+      disposed = true;
       cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
       ro.disconnect();
       window.removeEventListener('resize', syncBounds);
       window.removeEventListener('scroll', syncBounds, true);
+      if (unlistenLoaded) unlistenLoaded();
     };
-  }, [media, isNativeReady, hideNativeView, isDraggingFile]);
+  }, [media, isNativeReady, hideNativeView, isDraggingFile, syncRevision]);
 
   return (
     <div

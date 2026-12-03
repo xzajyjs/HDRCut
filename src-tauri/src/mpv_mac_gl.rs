@@ -907,6 +907,19 @@ extern "C" fn main_thread_redraw_trampoline(_ctx: *mut c_void) {
         return;
     }
 
+    // Never consume MPV_RENDER_UPDATE_FRAME while the host NSView is still hidden or tiny,
+    // because macOS Core Animation ignores [layer setNeedsDisplay] on hidden views!
+    if st.child_view != 0 {
+        unsafe {
+            let child = st.child_view as *mut AnyObject;
+            let is_hidden: Bool = msg_send![child, isHidden];
+            let frame: NSRect = msg_send![child, frame];
+            if is_hidden.as_bool() || frame.size.width < 2.0 || frame.size.height < 2.0 {
+                return;
+            }
+        }
+    }
+
     let rctx = st.render_ctx.load(Ordering::Acquire) as MpvRenderContext;
     if rctx.is_null() {
         return;
@@ -918,6 +931,32 @@ extern "C" fn main_thread_redraw_trampoline(_ctx: *mut c_void) {
             let layer = st.gl_layer as *mut AnyObject;
             let _: () = msg_send![layer, setNeedsDisplay];
         }
+    }
+}
+
+extern "C" fn force_redraw_trampoline(_ctx: *mut c_void) {
+    let st = {
+        let guard = ACTIVE_RENDERER.lock();
+        guard.clone()
+    };
+    let Some(st) = st else { return };
+    if st.shutting_down.load(Ordering::Acquire) || st.gl_layer == 0 || st.child_view == 0 {
+        return;
+    }
+    unsafe {
+        let child = st.child_view as *mut AnyObject;
+        let is_hidden: Bool = msg_send![child, isHidden];
+        let frame: NSRect = msg_send![child, frame];
+        if is_hidden.as_bool() || frame.size.width < 2.0 || frame.size.height < 2.0 {
+            return;
+        }
+        let rctx = st.render_ctx.load(Ordering::Acquire) as MpvRenderContext;
+        if !rctx.is_null() {
+            let _ = (st.lib.render_context_update)(rctx);
+        }
+        let layer = st.gl_layer as *mut AnyObject;
+        let _: () = msg_send![child, setNeedsDisplay: Bool::YES];
+        let _: () = msg_send![layer, setNeedsDisplay];
     }
 }
 
@@ -1218,23 +1257,55 @@ impl MacEmbeddedRenderer {
                         rect.origin.x, rect.origin.y, rect.size.width, rect.size.height
                     );
                 }
+                let was_hidden: Bool = msg_send![child, isHidden];
                 // Disable implicit Core Animation timing so resizing tracks the viewport 1:1 with zero lag,
                 // and let `child setFrame:` drive its hosted layer frame (never overwrite layer.frame origin to 0,0!).
                 if let Some(catx) = AnyClass::get(c"CATransaction") {
                     let _: () = msg_send![catx, begin];
                     let _: () = msg_send![catx, setDisableActions: Bool::YES];
                 }
+                if was_hidden.as_bool() {
+                    // Re-assert child NSView above WKWebView whenever transitioning from hidden -> visible
+                    let _: () = msg_send![parent, addSubview: child, positioned: 1isize, relativeTo: wv];
+                }
                 let _: () = msg_send![child, setFrame: rect];
                 if scale_factor > 0.0 {
                     let _: () = msg_send![layer, setContentsScale: scale_factor];
                 }
                 let _: () = msg_send![child, setHidden: Bool::NO];
+                let _: () = msg_send![child, setNeedsDisplay: Bool::YES];
                 let _: () = msg_send![layer, setNeedsDisplay];
                 if let Some(catx) = AnyClass::get(c"CATransaction") {
                     let _: () = msg_send![catx, commit];
                 }
+                // After unhiding, drain any deferred MPV_RENDER_UPDATE_FRAME and guarantee a Core Animation draw pass
+                if was_hidden.as_bool() {
+                    let rctx = st.render_ctx.load(Ordering::Acquire) as MpvRenderContext;
+                    if !rctx.is_null() {
+                        let _ = (st.lib.render_context_update)(rctx);
+                    }
+                    dispatch_async_f(
+                        &_dispatch_main_q as *const c_void,
+                        std::ptr::null_mut(),
+                        force_redraw_trampoline,
+                    );
+                }
             }
         });
+    }
+
+    /// Schedules a safe main-queue redraw of the CAOpenGLLayer (e.g., immediately after file load).
+    pub fn request_redraw(&self) {
+        if self.state.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        unsafe {
+            dispatch_async_f(
+                &_dispatch_main_q as *const c_void,
+                std::ptr::null_mut(),
+                force_redraw_trampoline,
+            );
+        }
     }
 
     /// Configures macOS Core Animation EDR (Extended Dynamic Range) & ColorSpace
