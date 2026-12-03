@@ -285,6 +285,53 @@ pub struct AiModelProgressEvent {
     pub message: String,
 }
 
+/// Validate downloaded file header/content according to target file extension.
+/// `.json` files (e.g. `constants.json`, `vocab.json`) legitimately start with `{` and are parsed as JSON;
+/// `.txt` and binary `.onnx` files reject HTML (`<`) and JSON API error bodies (`{`).
+fn validate_downloaded_payload(dest: &Path, part_path: &Path) -> Result<(), String> {
+    let ext = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "json" {
+        let bytes =
+            std::fs::read(part_path).map_err(|e| format!("无法读取已下载 JSON 文件: {e}"))?;
+        let trimmed = bytes
+            .iter()
+            .copied()
+            .find(|b| !b.is_ascii_whitespace())
+            .unwrap_or(b'<');
+        if trimmed == b'<' {
+            return Err("返回了无效网页内容".to_string());
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| "返回了无效 JSON 内容".to_string())?;
+        if let Some(obj) = parsed.as_object() {
+            if obj.len() <= 2 && obj.contains_key("error") {
+                return Err("镜像返回了错误响应".to_string());
+            }
+        }
+        return Ok(());
+    }
+
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(part_path).map_err(|e| format!("无法读取已下载文件: {e}"))?;
+    let mut head = [0u8; 512];
+    let n = file.read(&mut head).unwrap_or(0);
+    let first_non_ws = head[..n]
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace())
+        .unwrap_or(b'<');
+    if first_non_ws == b'<' || first_non_ws == b'{' {
+        return Err("返回了无效网页内容".to_string());
+    }
+    Ok(())
+}
+
 pub struct AiModelDownloader {
     cancel_flag: Arc<AtomicBool>,
     in_progress: Arc<AtomicBool>,
@@ -747,12 +794,8 @@ impl AiModelDownloader {
                                 .map(|m| m.len())
                                 .unwrap_or(0);
                             if sz >= min_valid_bytes {
-                                let first_byte = std::fs::read(&part_path)
-                                    .ok()
-                                    .and_then(|b| b.first().copied())
-                                    .unwrap_or(b'<');
-                                if first_byte == b'<' || first_byte == b'{' {
-                                    last_err = format!("线路 {} 返回了无效网页内容", idx + 1);
+                                if let Err(reason) = validate_downloaded_payload(dest, &part_path) {
+                                    last_err = format!("线路 {} {}", idx + 1, reason);
                                     let _ = std::fs::remove_file(&part_path);
                                     break;
                                 }
@@ -842,9 +885,14 @@ impl AiModelDownloader {
             }
         }
 
+        let hint = if validate_yolo_onnx {
+            "可检查网络/代理或使用「本地导入 .onnx」"
+        } else {
+            "可检查网络/代理后重试"
+        };
         let err_msg = format!(
-            "下载 {} 失败（已尝试全部镜像）：{}。可检查网络/代理或使用「本地导入 .onnx」",
-            display_name, last_err
+            "下载 {} 失败（已尝试全部镜像）：{}。{}",
+            display_name, last_err, hint
         );
         let _ = app.emit(
             "ai-model-progress",
@@ -952,5 +1000,43 @@ mod tests {
         }
         assert_eq!(get_model_spec("yolo11m").unwrap().reanchor_interval, 10);
         assert_eq!(get_model_spec("yolo11x").unwrap().sample_fps, 24.0);
+    }
+
+    #[test]
+    fn test_validate_downloaded_payload_accepts_json_and_rejects_html() {
+        let tmp = std::env::temp_dir().join("hdrcut_test_dl_validate");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // Valid constants.json starting with '{' must pass
+        let json_part = tmp.join("constants.part");
+        let json_dest = tmp.join("constants.json");
+        std::fs::write(&json_part, r#"{"maskmem_tpos_enc": [0.1, 0.2]}"#).unwrap();
+        assert!(validate_downloaded_payload(&json_dest, &json_part).is_ok());
+
+        // HTML error page disguised as .json must fail
+        std::fs::write(&json_part, "<!DOCTYPE html><html>404</html>").unwrap();
+        assert!(validate_downloaded_payload(&json_dest, &json_part).is_err());
+
+        // API error JSON disguised as .json must fail
+        std::fs::write(&json_part, r#"{"error": "Repository not found"}"#).unwrap();
+        assert!(validate_downloaded_payload(&json_dest, &json_part).is_err());
+
+        // Valid merges.txt must pass, HTML must fail
+        let txt_part = tmp.join("merges.part");
+        let txt_dest = tmp.join("merges.txt");
+        std::fs::write(&txt_part, "#version: 0.2\ni n\n").unwrap();
+        assert!(validate_downloaded_payload(&txt_dest, &txt_part).is_ok());
+        std::fs::write(&txt_part, "<html>blocked</html>").unwrap();
+        assert!(validate_downloaded_payload(&txt_dest, &txt_part).is_err());
+
+        // Binary ONNX must pass, HTML/JSON must fail
+        let onnx_part = tmp.join("model.part");
+        let onnx_dest = tmp.join("model.onnx");
+        std::fs::write(&onnx_part, [0x08u8, 0x09, 0x12, 0x07, b'p', b'y', b't', b'o']).unwrap();
+        assert!(validate_downloaded_payload(&onnx_dest, &onnx_part).is_ok());
+        std::fs::write(&onnx_part, r#"{"error":"unauthorized"}"#).unwrap();
+        assert!(validate_downloaded_payload(&onnx_dest, &onnx_part).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

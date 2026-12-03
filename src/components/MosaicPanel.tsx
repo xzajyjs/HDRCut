@@ -1,7 +1,5 @@
 import React, { useState } from 'react';
 import {
-  ChevronDown,
-  Cpu,
   Crosshair,
   Download,
   Eye,
@@ -9,16 +7,12 @@ import {
   Loader2,
   MousePointerClick,
   Pencil,
-  ScanSearch,
   Search,
   Settings2,
-  ShieldAlert,
-  SquareDashedMousePointer,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
-  AiModelId,
   AiModelProgressEvent,
   AiModelStatus,
   MosaicShape,
@@ -27,14 +21,13 @@ import type {
   TrackProgressEvent,
 } from '../types/media';
 import { formatTimecode } from '../utils/timecode';
-import { useI18n, type TranslationKey } from '../i18n';
+import { useI18n } from '../i18n';
 
 interface MosaicPanelProps {
   hasMedia: boolean;
   tracks: MosaicTrack[];
   selectedTrackId: string | null;
   modelStatus: AiModelStatus | null;
-  activeModelId: AiModelId;
   downloadingModelId: string | null;
   modelProgress: AiModelProgressEvent | null;
   isTracking: boolean;
@@ -43,15 +36,11 @@ interface MosaicPanelProps {
   stopOnSceneCut: boolean;
   onChangeDirection: (dir: 'bidirectional' | 'forward') => void;
   onToggleSceneCut: (val: boolean) => void;
-  onSelectModel: (id: AiModelId) => void;
   onOpenModelManager: () => void;
-  onQuickDownloadRecommended: () => void;
   onDownloadBundle: (bundleId: 'sam21_tiny' | 'text_search') => void;
   onCancelDownloadModels: () => void;
   onStartSam2Click: () => void;
   onStartTextSearch: (query: string) => void;
-  onStartAiDetect: () => void;
-  onStartManualDraw: () => void;
   onCancelTracking: () => void;
   onSelectTrack: (id: string | null) => void;
   onUpdateTrack: (id: string, patch: Partial<MosaicTrack>) => void;
@@ -67,7 +56,6 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
   tracks,
   selectedTrackId,
   modelStatus,
-  activeModelId,
   downloadingModelId,
   modelProgress,
   isTracking,
@@ -76,15 +64,11 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
   stopOnSceneCut,
   onChangeDirection,
   onToggleSceneCut,
-  onSelectModel,
   onOpenModelManager,
-  onQuickDownloadRecommended,
   onDownloadBundle,
   onCancelDownloadModels,
   onStartSam2Click,
   onStartTextSearch,
-  onStartAiDetect,
-  onStartManualDraw,
   onCancelTracking,
   onSelectTrack,
   onUpdateTrack,
@@ -96,165 +80,106 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
   const [textQuery, setTextQuery] = useState('');
 
-  const installedModels = (modelStatus?.models ?? []).filter((m) => m.installed);
   const sam2Ready = Boolean(modelStatus?.sam2Ready);
   const textSearchReady = Boolean(modelStatus?.textSearchReady);
-  const modelsReady = Boolean(sam2Ready || (modelStatus?.trackerReady && installedModels.length > 0));
   const isDownloadingModels = Boolean(downloadingModelId);
   const selectedTrack = tracks.find((tr) => tr.id === selectedTrackId) ?? tracks[0] ?? null;
   const selectedHasMask = Boolean(selectedTrack?.keyframes.some((k) => Boolean(k.maskBits)));
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      {/* Top Actions & Model Tier Switcher */}
+      {/* Minimalist Top Bar: Engine Status + Click-to-Track + Text Search */}
       <div className="p-3 border-b border-white/[0.06] space-y-2.5 shrink-0">
-        {/* Compact Active Model Bar (always visible so users can switch/manage/delete models anytime!) */}
-        <div className="p-2 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
-          <div className="flex items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1 min-w-0 flex-wrap">
-              <Cpu className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-              {sam2Ready ? (
-                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/35 text-[9px] font-mono font-semibold text-cyan-200 shrink-0">
-                  SAM 2.1
+        {/* Row 1: Ultra-compact Engine Status Strip */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                sam2Ready ? 'bg-emerald-400' : 'bg-amber-400'
+              }`}
+            />
+            <span className="text-[11px] font-medium text-zinc-200 truncate">
+              {sam2Ready ? 'SAM 2.1' : t('mosaic.sam2NotInstalled')}
+            </span>
+            {sam2Ready && modelStatus?.aiBackend && modelStatus.aiBackend.includes('Metal') && (
+              <span
+                title="Apple Silicon Metal GPU + VideoToolbox"
+                className="px-1.5 py-0.5 rounded bg-emerald-500/12 border border-emerald-400/25 text-[9px] font-mono font-medium text-emerald-300 shrink-0"
+              >
+                Metal
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onOpenModelManager}
+            className="h-6 px-2 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] hover:border-white/[0.16] text-[10px] font-medium text-zinc-300 hover:text-white flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+          >
+            <Settings2 className="w-3 h-3 text-zinc-400" />
+            <span>{t('mosaic.modelsBtn')}</span>
+          </button>
+        </div>
+
+        {/* Download Progress / Error (only shown when active) */}
+        {isDownloadingModels && (
+          <div className="p-2 rounded-lg bg-white/[0.03] border border-white/[0.08] space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-[10px] text-cyan-200">
+              <span className="flex items-center gap-1.5 truncate">
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                <span className="truncate">
+                  {modelProgress?.message || t('mosaic.downloading')}
                 </span>
-              ) : (
-                <button
-                  type="button"
-                  disabled={isDownloadingModels}
-                  onClick={() => onDownloadBundle('sam21_tiny')}
-                  className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[9px] font-medium text-amber-200 cursor-pointer transition-colors shrink-0 disabled:opacity-40"
-                >
-                  {t('mosaic.downloadSam2')}
-                </button>
-              )}
-              {modelStatus?.aiBackend && modelStatus.aiBackend.includes('Metal') && (
-                <span
-                  title="Apple Silicon Metal GPU + VideoToolbox"
-                  className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-[9px] font-mono font-semibold text-emerald-300 shrink-0"
-                >
-                  Metal GPU
-                </span>
-              )}
+              </span>
+              <span className="font-mono shrink-0">
+                {Math.round(modelProgress?.percent ?? 0)}%
+              </span>
+            </div>
+            <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+              <div
+                className="h-full bg-cyan-400 transition-all duration-200"
+                style={{ width: `${Math.min(100, Math.max(2, modelProgress?.percent ?? 4))}%` }}
+              />
             </div>
             <button
               type="button"
-              onClick={onOpenModelManager}
-              className="h-6 px-2 rounded-md bg-white/[0.07] hover:bg-cyan-500/20 border border-white/[0.09] hover:border-cyan-400/40 text-[10px] font-medium text-cyan-200 flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+              onClick={onCancelDownloadModels}
+              className="w-full h-6 rounded-md bg-white/[0.05] hover:bg-rose-500/20 text-[10px] text-zinc-300 hover:text-rose-200 cursor-pointer transition-colors"
             >
-              <Settings2 className="w-3 h-3" />
-              <span>{t('mosaic.manageModels')}</span>
+              {t('mosaic.cancelDownload')}
             </button>
           </div>
+        )}
 
-          {installedModels.length > 0 ? (
-            <div className="relative flex items-center bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] rounded-md h-7 w-full transition-colors">
-              <Cpu className="w-3 h-3 text-cyan-400 shrink-0 ml-2 pointer-events-none" />
-              <select
-                value={
-                  installedModels.some((m) => m.id === activeModelId)
-                    ? activeModelId
-                    : installedModels[0].id
-                }
-                onChange={(e) => onSelectModel(e.target.value as AiModelId)}
-                disabled={isTracking || isDownloadingModels}
-                className="appearance-none bg-transparent w-full h-full pl-1.5 pr-6 text-[11px] font-medium text-zinc-200 outline-none truncate cursor-pointer disabled:opacity-35"
-              >
-                {installedModels.map((m) => (
-                  <option key={m.id} value={m.id} className="bg-[#111520] text-zinc-100">
-                    {t(`mosaic.modelTier.${m.id}.name` as TranslationKey)}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3 h-3 text-zinc-400 pointer-events-none absolute right-2" />
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <div className="flex items-start gap-1.5 text-[10px] text-amber-200/90 leading-relaxed">
-                <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                <span>{t('mosaic.modelNotReady')}</span>
-              </div>
-              {isDownloadingModels ? (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[10px] text-cyan-200">
-                    <span className="truncate">
-                      {modelProgress?.message || t('mosaic.downloading')}
-                    </span>
-                    <span className="font-mono shrink-0 ml-2">
-                      {Math.round(modelProgress?.percent ?? 0)}%
-                    </span>
-                  </div>
-                  <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                    <div
-                      className="h-full bg-gradient-to-r from-cyan-400 to-sky-400 transition-all duration-200"
-                      style={{
-                        width: `${Math.min(100, Math.max(2, modelProgress?.percent ?? 4))}%`,
-                      }}
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onCancelDownloadModels}
-                    className="w-full h-6 rounded-md bg-white/[0.06] hover:bg-rose-500/20 text-[10px] text-zinc-300 hover:text-rose-200 cursor-pointer"
-                  >
-                    {t('mosaic.cancelDownload')}
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={onQuickDownloadRecommended}
-                    className="flex-1 h-7 px-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>{t('mosaic.downloadModels')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onOpenModelManager}
-                    className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-zinc-200 text-[10px] cursor-pointer"
-                  >
-                    5 档可选
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
+        {modelProgress?.status === 'error' && !isDownloadingModels && (
+          <p className="text-[10px] text-rose-300 leading-snug bg-rose-500/10 border border-rose-500/25 rounded-lg px-2 py-1.5">
+            {modelProgress.message}
+          </p>
+        )}
 
-          {isDownloadingModels && installedModels.length > 0 && (
-            <div className="space-y-1 pt-1 border-t border-white/[0.06]">
-              <div className="flex items-center justify-between text-[10px] text-cyan-200">
-                <span className="truncate">{modelProgress?.message || t('mosaic.downloading')}</span>
-                <span className="font-mono shrink-0 ml-1">
-                  {Math.round(modelProgress?.percent ?? 0)}%
-                </span>
-              </div>
-              <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
-                <div
-                  className="h-full bg-cyan-400 transition-all duration-200"
-                  style={{ width: `${Math.min(100, Math.max(2, modelProgress?.percent ?? 4))}%` }}
-                />
-              </div>
-            </div>
-          )}
+        {/* Row 2: Single Primary Action — Click to Track (or 1-Click Install SAM 2.1) */}
+        {sam2Ready ? (
+          <button
+            type="button"
+            disabled={!hasMedia || isTracking || isDownloadingModels}
+            onClick={onStartSam2Click}
+            className="w-full h-9 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/22 border border-cyan-400/45 hover:border-cyan-300/75 text-cyan-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <MousePointerClick className="w-4 h-4 text-cyan-300 shrink-0" />
+            <span>{t('mosaic.clickTrack')}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={isDownloadingModels}
+            onClick={() => onDownloadBundle('sam21_tiny')}
+            className="w-full h-9 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <Download className="w-4 h-4 shrink-0" />
+            <span>{t('mosaic.downloadSam2Full')}</span>
+          </button>
+        )}
 
-          {modelProgress?.status === 'error' && (
-            <p className="text-[10px] text-rose-300 leading-snug">{modelProgress.message}</p>
-          )}
-        </div>
-
-        {/* Primary v2.1 Hero Action: Click-to-Track Any Object (SAM 2.1 Tiny) */}
-        <button
-          type="button"
-          disabled={!hasMedia || isTracking || isDownloadingModels}
-          onClick={onStartSam2Click}
-          className="w-full h-9 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/45 hover:border-cyan-300/75 text-cyan-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          <MousePointerClick className="w-4 h-4 text-cyan-300 shrink-0" />
-          <span className="truncate">{t('mosaic.clickTrack')}</span>
-        </button>
-
-        {/* Anchor-Frame Text Semantic Search Bar (CLIP + YOLO-World v2) */}
+        {/* Row 3: Sleek 1-Line Anchor-Frame Text Semantic Search */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -263,8 +188,8 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
           }}
           className="flex items-center gap-1.5"
         >
-          <div className="flex-1 min-w-0 h-8 px-2 rounded-lg bg-zinc-950/75 border border-white/[0.1] hover:border-sky-400/40 focus-within:border-sky-400/75 flex items-center gap-1.5 transition-colors">
-            <Search className="w-3.5 h-3.5 text-sky-400 shrink-0 pointer-events-none" />
+          <div className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-zinc-950/70 border border-white/[0.09] hover:border-white/[0.18] focus-within:border-cyan-400/60 flex items-center gap-1.5 transition-colors">
+            <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0 pointer-events-none" />
             <input
               type="text"
               value={textQuery}
@@ -279,35 +204,13 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
             type="submit"
             disabled={!hasMedia || isTracking || isDownloadingModels}
             title={textSearchReady ? t('mosaic.textSearchLabel') : t('mosaic.downloadTextSearch')}
-            className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-sky-500/20 border border-white/[0.1] hover:border-sky-400/50 text-sky-200 text-[11px] font-medium shrink-0 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.09] hover:border-cyan-400/45 text-zinc-200 text-[11px] font-medium shrink-0 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {t('mosaic.textSearchBtn')}
           </button>
         </form>
 
-        {/* Secondary Action Buttons: AI Detect & Manual Box (identical non-scaling border-highlight hover) */}
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            disabled={!hasMedia || isTracking || isDownloadingModels}
-            onClick={onStartAiDetect}
-            className="h-8 px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.1] hover:border-cyan-400/55 text-zinc-100 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <ScanSearch className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-            <span className="truncate">{t('mosaic.aiDetect')}</span>
-          </button>
-          <button
-            type="button"
-            disabled={!hasMedia || isTracking || isDownloadingModels}
-            onClick={onStartManualDraw}
-            className="h-8 px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.1] hover:border-emerald-400/55 text-zinc-100 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <SquareDashedMousePointer className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span className="truncate">{t('mosaic.manualBox')}</span>
-          </button>
-        </div>
-
-        {/* Tracking Direction & Scene Cut Options */}
+        {/* Row 4: Tracking Direction & Scene Cut Options */}
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="flex rounded-lg bg-white/[0.04] p-0.5 border border-white/[0.06] flex-1">
             <button
@@ -372,19 +275,10 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
         {tracks.length === 0 ? (
           <div className="py-10 px-3 text-center space-y-2">
             <div className="w-10 h-10 mx-auto rounded-xl bg-white/[0.04] border border-white/[0.07] flex items-center justify-center">
-              <ScanSearch className="w-5 h-5 text-zinc-500" />
+              <MousePointerClick className="w-5 h-5 text-zinc-500" />
             </div>
             <div className="text-xs font-medium text-zinc-300">{t('mosaic.emptyTitle')}</div>
             <p className="text-[11px] text-zinc-500 leading-relaxed">{t('mosaic.emptyHint')}</p>
-            {!modelsReady && (
-              <button
-                type="button"
-                onClick={onOpenModelManager}
-                className="mt-2 h-7 px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[11px] text-cyan-300 cursor-pointer"
-              >
-                {t('mosaic.manageModels')}
-              </button>
-            )}
           </div>
         ) : (
           <>

@@ -2244,85 +2244,6 @@ export function App() {
     [aiModelStatus]
   );
 
-  const handleStartAiDetect = useCallback(async () => {
-    if (!media || !media.video) return;
-    handleSkimEnd(false);
-    await invoke('player_set_pause', { paused: true }).catch(() => {});
-    const ok = await ensureModelsForAction(true);
-    if (!ok) return;
-
-    const anchorTime = playerState.time_pos || 0;
-    try {
-      const frame = await invoke<CapturedFrame>('ai_capture_frame', {
-        inputPath: media.file_path,
-        timeSec: anchorTime,
-        fallbackW: media.video.width,
-        fallbackH: media.video.height,
-      });
-      setMosaicOverlay({
-        mode: 'detect',
-        frame,
-        anchorTime,
-        detectedObjects: [],
-        isDetecting: true,
-        initialBox: null,
-      });
-      const objs = await invoke<DetectedObject[]>('ai_detect_objects', {
-        inputPath: media.file_path,
-        timeSec: anchorTime,
-        videoW: media.video.width,
-        videoH: media.video.height,
-        confThreshold: 0.25,
-        modelId: activeAiModelId,
-      });
-      setMosaicOverlay((prev) =>
-        prev ? { ...prev, detectedObjects: objs, isDetecting: false } : null
-      );
-    } catch (err) {
-      setMosaicOverlay(null);
-      setAiModelProgress({
-        status: 'error',
-        model: activeAiModelId,
-        percent: 0,
-        downloadedBytes: 0,
-        totalBytes: 0,
-        message: String(err),
-      });
-    }
-  }, [media, playerState.time_pos, handleSkimEnd, ensureModelsForAction, activeAiModelId]);
-
-  const handleStartManualDraw = useCallback(async () => {
-    if (!media || !media.video) return;
-    handleSkimEnd(false);
-    await invoke('player_set_pause', { paused: true }).catch(() => {});
-    const anchorTime = playerState.time_pos || 0;
-    try {
-      const frame = await invoke<CapturedFrame>('ai_capture_frame', {
-        inputPath: media.file_path,
-        timeSec: anchorTime,
-        fallbackW: media.video.width,
-        fallbackH: media.video.height,
-      });
-      setMosaicOverlay({
-        mode: 'draw',
-        frame,
-        anchorTime,
-        detectedObjects: [],
-        isDetecting: false,
-        initialBox: null,
-      });
-    } catch (err) {
-      setAiModelProgress({
-        status: 'error',
-        model: 'tracker',
-        percent: 0,
-        downloadedBytes: 0,
-        totalBytes: 0,
-        message: String(err),
-      });
-    }
-  }, [media, playerState.time_pos, handleSkimEnd]);
-
   const handleStartSam2Click = useCallback(async () => {
     if (!media || !media.video) return;
     handleSkimEnd(false);
@@ -5016,7 +4937,6 @@ export function App() {
                 tracks={activeTab.mosaicTracks || []}
                 selectedTrackId={selectedMosaicId}
                 modelStatus={aiModelStatus}
-                activeModelId={activeAiModelId}
                 downloadingModelId={downloadingModelId}
                 modelProgress={aiModelProgress}
                 isTracking={isTrackingMosaic}
@@ -5025,15 +4945,11 @@ export function App() {
                 stopOnSceneCut={stopOnSceneCut}
                 onChangeDirection={setTrackDirection}
                 onToggleSceneCut={setStopOnSceneCut}
-                onSelectModel={handleSelectAiModel}
                 onOpenModelManager={() => setShowModelManager(true)}
-                onQuickDownloadRecommended={() => void handleDownloadAiModel('sam21_tiny')}
                 onDownloadBundle={(bid) => void handleDownloadAiModel(bid)}
                 onCancelDownloadModels={handleCancelDownloadAiModels}
                 onStartSam2Click={() => void handleStartSam2Click()}
                 onStartTextSearch={(q) => void handleStartTextSearch(q)}
-                onStartAiDetect={() => void handleStartAiDetect()}
-                onStartManualDraw={() => void handleStartManualDraw()}
                 onCancelTracking={handleCancelMosaicTracking}
                 onSelectTrack={setSelectedMosaicId}
                 onUpdateTrack={handleUpdateMosaicTrack}

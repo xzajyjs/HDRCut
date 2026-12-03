@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Cpu,
   Download,
   FolderInput,
@@ -61,9 +63,13 @@ export const AiModelManagerModal: React.FC<AiModelManagerModalProps> = ({
   onClose,
 }) => {
   const { t } = useI18n();
+  const [showLegacy, setShowLegacy] = useState(false);
   if (!open) return null;
 
   const models = modelStatus?.models ?? [];
+  const legacyInstalledBytes =
+    models.filter((m) => m.installed).reduce((sum, m) => sum + m.sizeBytes, 0) +
+    (modelStatus?.trackerReady ? modelStatus.trackerSizeBytes : 0);
   const isBusyDownloading = Boolean(downloadingModelId);
 
   return (
@@ -298,11 +304,38 @@ export const AiModelManagerModal: React.FC<AiModelManagerModalProps> = ({
             );
           })()}
 
-          <div className="pt-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 px-0.5">
-            {t('mosaic.yoloSectionTitle')}
+          {modelProgress?.status === 'error' && (
+            <div className="p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/35 text-[11px] text-rose-200 leading-relaxed">
+              {modelProgress.message}
+            </div>
+          )}
+
+          {/* Collapsible Legacy Models Section (v2.0 YOLO11 / VitTrack — hidden by default for minimalist UX) */}
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={() => setShowLegacy((v) => !v)}
+              className="w-full py-2 px-2.5 rounded-lg bg-white/[0.025] hover:bg-white/[0.05] border border-white/[0.06] flex items-center justify-between text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5">
+                {showLegacy ? (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{t('mosaic.legacyModelsToggle')}</span>
+              </span>
+              {legacyInstalledBytes > 0 && (
+                <span className="text-[10px] font-mono text-zinc-500">
+                  {formatBytes(legacyInstalledBytes)}
+                </span>
+              )}
+            </button>
           </div>
 
-          {models.map((item) => {
+          {showLegacy && (
+            <div className="space-y-2.5 pt-1">
+              {models.map((item) => {
             const isActive = item.installed && activeModelId === item.id;
             const isThisDownloading = downloadingModelId === item.id;
             const nameKey = `mosaic.modelTier.${item.id}.name` as TranslationKey;
@@ -444,48 +477,44 @@ export const AiModelManagerModal: React.FC<AiModelManagerModalProps> = ({
             );
           })}
 
-          {modelProgress?.status === 'error' && (
-            <div className="p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/35 text-[11px] text-rose-200 leading-relaxed">
-              {modelProgress.message}
+              {/* Shared VitTrack Motion Core Row */}
+              <div className="p-3 rounded-xl bg-black/30 border border-white/[0.06] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0 text-[11px]">
+                  <CheckCircle2
+                    className={`w-4 h-4 shrink-0 ${
+                      modelStatus?.trackerReady ? 'text-emerald-400' : 'text-zinc-500'
+                    }`}
+                  />
+                  <span className={modelStatus?.trackerReady ? 'text-zinc-200' : 'text-zinc-400'}>
+                    {modelStatus?.trackerReady
+                      ? t('mosaic.trackerCoreReady')
+                      : t('mosaic.trackerCoreMissing')}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isBusyDownloading}
+                    onClick={() => onImportLocalModel('tracker')}
+                    className="h-6 px-2 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] text-zinc-300 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                  >
+                    <FolderInput className="w-3 h-3" />
+                    <span>{t('mosaic.import')}</span>
+                  </button>
+                  {modelStatus?.trackerReady && (
+                    <button
+                      type="button"
+                      disabled={isBusyDownloading}
+                      onClick={() => onDeleteModel('tracker')}
+                      className="h-6 px-2 rounded bg-white/[0.05] hover:bg-rose-500/20 text-[10px] text-zinc-400 hover:text-rose-200 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           )}
-
-          {/* Shared VitTrack Motion Core Row */}
-          <div className="p-3 rounded-xl bg-black/30 border border-white/[0.06] flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0 text-[11px]">
-              <CheckCircle2
-                className={`w-4 h-4 shrink-0 ${
-                  modelStatus?.trackerReady ? 'text-emerald-400' : 'text-zinc-500'
-                }`}
-              />
-              <span className={modelStatus?.trackerReady ? 'text-zinc-200' : 'text-zinc-400'}>
-                {modelStatus?.trackerReady
-                  ? t('mosaic.trackerCoreReady')
-                  : t('mosaic.trackerCoreMissing')}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={isBusyDownloading}
-                onClick={() => onImportLocalModel('tracker')}
-                className="h-6 px-2 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] text-zinc-300 flex items-center gap-1 cursor-pointer disabled:opacity-40"
-              >
-                <FolderInput className="w-3 h-3" />
-                <span>{t('mosaic.import')}</span>
-              </button>
-              {modelStatus?.trackerReady && (
-                <button
-                  type="button"
-                  disabled={isBusyDownloading}
-                  onClick={() => onDeleteModel('tracker')}
-                  className="h-6 px-2 rounded bg-white/[0.05] hover:bg-rose-500/20 text-[10px] text-zinc-400 hover:text-rose-200 flex items-center gap-1 cursor-pointer disabled:opacity-40"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-          </div>
         </div>
 
         {/* Footer */}
