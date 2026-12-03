@@ -159,6 +159,7 @@ pub struct AiModelStatus {
     pub tracker_size_bytes: u64,
     pub total_size_bytes: u64,
     pub models_dir: String,
+    pub ai_backend: String,
     pub models: Vec<AiModelItemStatus>,
 }
 
@@ -274,6 +275,7 @@ impl AiModelDownloader {
             tracker_size_bytes: trk_size,
             total_size_bytes: detector_total + trk_size,
             models_dir: dir.to_string_lossy().to_string(),
+            ai_backend: crate::ai_tracker::active_ai_backend(),
             models,
         })
     }

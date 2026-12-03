@@ -6,7 +6,10 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::exporter::{resolve_smart_encoder, ExportRequest, SmartCutVideoMeta};
+use crate::exporter::{
+    build_vt_vui_metadata_bsf, meta_is_10bit, resolve_hw_smart_encoder, resolve_smart_encoder,
+    ExportRequest, SmartCutVideoMeta,
+};
 use crate::mosaic::{MosaicTrack, NormalizedBox};
 
 /// Smoothstep interpolation `3t^2 - 2t^3` on `[0, 1]`.
@@ -534,25 +537,78 @@ pub async fn encode_mosaic_clip(
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancelled: &Arc<Mutex<bool>>,
 ) -> Result<(), String> {
-    let encoder = resolve_smart_encoder(&meta.codec_name)
-        .unwrap_or("libx265");
+    let sw_encoder = resolve_smart_encoder(&meta.codec_name).unwrap_or("libx265");
+    let is_10bit = meta_is_10bit(meta);
+
+    // Prefer Apple Silicon VideoToolbox hardware acceleration on macOS with automatic software fallback
+    if let Some(hw_encoder) = resolve_hw_smart_encoder(&meta.codec_name, is_10bit) {
+        match encode_mosaic_clip_with_encoder(
+            ffmpeg,
+            req,
+            meta,
+            seek_base,
+            start,
+            duration,
+            temp_fmt,
+            out_path,
+            active_pid,
+            cancelled,
+            hw_encoder,
+            is_10bit,
+            true,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(_) if *cancelled.lock() => return Err("导出已取消".to_string()),
+            Err(hw_err) => {
+                eprintln!(
+                    "[HDRCut Mosaic Export] VideoToolbox ({hw_encoder}) fallback to {sw_encoder}: {hw_err}"
+                );
+            }
+        }
+    }
+
+    encode_mosaic_clip_with_encoder(
+        ffmpeg,
+        req,
+        meta,
+        seek_base,
+        start,
+        duration,
+        temp_fmt,
+        out_path,
+        active_pid,
+        cancelled,
+        sw_encoder,
+        is_10bit,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn encode_mosaic_clip_with_encoder(
+    ffmpeg: &Path,
+    req: &ExportRequest,
+    meta: &SmartCutVideoMeta,
+    seek_base: f64,
+    start: f64,
+    duration: f64,
+    temp_fmt: &str,
+    out_path: &Path,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    cancelled: &Arc<Mutex<bool>>,
+    encoder: &str,
+    is_10bit: bool,
+    use_hw_decode: bool,
+) -> Result<(), String> {
     let (w, h) = ensure_video_dims(&req.input_path, meta).await?;
     let fps = if meta.fps > 1.0 && meta.fps < 241.0 {
         meta.fps
     } else {
         30.0
     };
-
-    let is_10bit = meta
-        .pix_fmt
-        .as_deref()
-        .map(|p| p.contains("10") || p.contains("12") || p.contains("p010"))
-        .unwrap_or(false)
-        || meta
-            .color_transfer
-            .as_deref()
-            .map(|t| t == "smpte2084" || t == "arib-std-b67")
-            .unwrap_or(false);
 
     let is_bt2020 = meta
         .color_primaries
@@ -579,6 +635,9 @@ pub async fn encode_mosaic_clip(
         "-loglevel".into(),
         "error".into(),
     ];
+    if use_hw_decode {
+        crate::ai_tracker::push_hwaccel_decode_args(&mut dec_args);
+    }
     if fast_seek > 0.01 {
         dec_args.extend(["-ss".into(), format!("{fast_seek:.6}")]);
     }
@@ -635,13 +694,11 @@ pub async fn encode_mosaic_clip(
         "pipe:0".into(),
     ];
 
-    if fast_seek > 0.01 {
-        enc_args.extend(["-ss".into(), format!("{fast_seek:.6}")]);
+    // Seek Input 1 directly before -i so we never place an output-level -ss that would trim pipe:0 rawvideo.
+    if start > 0.001 {
+        enc_args.extend(["-ss".into(), format!("{start:.6}")]);
     }
     enc_args.extend(["-i".into(), req.input_path.clone()]);
-    if fine_seek > 0.001 {
-        enc_args.extend(["-ss".into(), format!("{fine_seek:.6}")]);
-    }
     enc_args.extend(["-t".into(), format!("{clip_dur:.6}")]);
 
     enc_args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a?".into()]);
@@ -650,11 +707,22 @@ pub async fn encode_mosaic_clip(
     }
 
     enc_args.extend(["-c:v".into(), encoder.into()]);
-    let out_pix_fmt = meta
-        .pix_fmt
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(pipe_pix_fmt);
+    let out_pix_fmt: &str = match encoder {
+        "hevc_videotoolbox" => {
+            if is_10bit {
+                "p010le"
+            } else {
+                "yuv420p"
+            }
+        }
+        "h264_videotoolbox" => "yuv420p",
+        "prores_videotoolbox" => "yuv422p10le",
+        _ => meta
+            .pix_fmt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(pipe_pix_fmt),
+    };
     enc_args.extend(["-pix_fmt".into(), out_pix_fmt.into()]);
 
     if let Some(ref cp) = meta.color_primaries {
@@ -746,6 +814,46 @@ pub async fn encode_mosaic_clip(
         }
         "prores_ks" => {
             enc_args.extend(["-profile:v".into(), "3".into()]);
+        }
+        "hevc_videotoolbox" => {
+            enc_args.extend([
+                "-profile:v".into(),
+                if is_10bit { "main10" } else { "main" }.into(),
+                "-q:v".into(),
+                "78".into(),
+                "-allow_sw".into(),
+                "1".into(),
+                "-frames_before".into(),
+                "1".into(),
+                "-frames_after".into(),
+                "1".into(),
+            ]);
+            if temp_fmt != "matroska" {
+                enc_args.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+            if let Some(bsf) = build_vt_vui_metadata_bsf(encoder, meta) {
+                enc_args.extend(["-bsf:v".into(), bsf]);
+            }
+        }
+        "h264_videotoolbox" => {
+            enc_args.extend([
+                "-profile:v".into(),
+                "high".into(),
+                "-q:v".into(),
+                "78".into(),
+                "-allow_sw".into(),
+                "1".into(),
+                "-frames_before".into(),
+                "1".into(),
+                "-frames_after".into(),
+                "1".into(),
+            ]);
+            if let Some(bsf) = build_vt_vui_metadata_bsf(encoder, meta) {
+                enc_args.extend(["-bsf:v".into(), bsf]);
+            }
+        }
+        "prores_videotoolbox" => {
+            enc_args.extend(["-profile:v".into(), "3".into(), "-allow_sw".into(), "1".into()]);
         }
         _ => {}
     }

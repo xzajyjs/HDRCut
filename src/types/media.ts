@@ -271,6 +271,7 @@ export interface AiModelStatus {
   trackerSizeBytes: number;
   totalSizeBytes: number;
   modelsDir: string;
+  aiBackend?: string;
   models: AiModelItemStatus[];
 }
 

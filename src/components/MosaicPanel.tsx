@@ -104,6 +104,14 @@ export const MosaicPanel: React.FC<MosaicPanelProps> = ({
               <span className="text-[10px] font-medium text-zinc-400 shrink-0">
                 {t('mosaic.activeModel')}
               </span>
+              {modelStatus?.aiBackend && modelStatus.aiBackend.includes('Metal') && (
+                <span
+                  title="Apple Silicon Metal GPU + VideoToolbox"
+                  className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-[9px] font-mono font-semibold text-emerald-300 shrink-0"
+                >
+                  Metal GPU
+                </span>
+              )}
             </div>
             <button
               type="button"

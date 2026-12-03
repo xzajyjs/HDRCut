@@ -7,6 +7,26 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.0.5] - 2026-12-03
+
+### English
+- **Apple Silicon Metal GPU Acceleration for AI Detection & Tracking (`7.3x–9.65x` Faster)**:
+  - Integrated pure-Rust `tract-metal` on macOS (`aarch64-apple-darwin`, zero external `.dylib` dependencies) so all 5 **YOLO11** detection & Re-ID tiers (`n/s/m/l/x`) run natively on the **Apple Silicon Metal GPU** (real-machine benchmarks: `YOLO11s` `148.5ms → 20.3ms` **7.31x**, `YOLO11x` `917.4ms → 95.1ms` **9.65x**), while ultra-lightweight `VitTrack` stays on ARM64 NEON CPU (`2.7ms/frame`) to avoid GPU dispatch overhead.
+  - Enabled **Apple VideoToolbox hardware decoding (`-hwaccel videotoolbox`)** across AI frame capture, single-frame detection, forward streaming, and backward chunk decoding (with automatic software fallback for unsupported codecs), and surfaced a live **`Metal GPU`** status badge in the Mosaic panel.
+- **Apple Silicon VideoToolbox Hardware Acceleration for Export**:
+  - Upgraded both **Dynamic Mosaic local GOP re-encoding** (`mosaic_render.rs`) and **Smart Cut boundary GOP re-encoding** (`exporter.rs`) on macOS to use **VideoToolbox hardware decoding + hardware encoding** (`hevc_videotoolbox` with 10-bit HDR10 `p010le` & `Main 10`, `h264_videotoolbox`, `prores_videotoolbox`), with `-frames_before 1 -frames_after 1` for clean GOP splicing and automatic graceful fallback to software `libx265`/`libx264` if an unsupported format is encountered.
+  - Added `hevc_metadata` / `h264_metadata` VUI bitstream filters (`colour_primaries`, `transfer_characteristics`, `matrix_coefficients`, `video_full_range_flag`) across local GOP and Advanced Export VideoToolbox pipelines so HDR10 (PQ/BT.2020) and HLG color metadata remain 100% intact.
+
+### 中文
+- **AI 物体识别与追踪全面接入 Apple Silicon Metal GPU 硬件加速（实测提速 7.3～9.65 倍）**：
+  - 在 macOS 端集成纯 Rust 的 `tract-metal` GPU 推理后端（零外部 `.dylib` 依赖），全系 5 档 **YOLO11（n/s/m/l/x）** 检测与周期性重锁均直接运行在 **Apple Metal GPU**（实机测试：`YOLO11s` `148.5ms → 20.3ms` **提速 7.31x**，`YOLO11x` `917.4ms → 95.1ms` **提速 9.65x**）；同时将仅 700 KB 的 `VitTrack` 保留在 ARM64 NEON CPU（`2.7ms/帧`）实现最优异构协作。
+  - 为 AI 截帧、单帧检测、前向流式追踪与倒序分片解码全面启用 **VideoToolbox 硬件解码（`-hwaccel videotoolbox`）**（不支持的编码自动无缝回退软解），并在打码面板展示 **`Metal GPU`** 加速状态标识。
+- **动态打码导出 & 精准剪辑边界导出接入 Apple Silicon VideoToolbox 硬件编解码**：
+  - 在 macOS 端为 **动态打码局部 GOP 重编码** 与 **精准剪辑边界 GOP 重编码** 默认启用 VideoToolbox 硬件解码与硬件编码（`hevc_videotoolbox` 支持 10-bit HDR10 `p010le` + `Main 10`、`h264_videotoolbox`、`prores_videotoolbox`），配合 `-frames_before 1 -frames_after 1` 保障无损拼接顺滑，遇到非常规格式自动回退 `libx265`/`libx264` 软编兜底。
+  - 同步为局部重编码与高级转码中的 VideoToolbox 输出补充 `hevc_metadata` / `h264_metadata` VUI 比特流元数据过滤器，确保导出片段完整保留 HDR10（BT.2020 + PQ / HLG）色彩标识。
+
+---
+
 ## [2.0.4] - 2026-12-03
 
 ### English

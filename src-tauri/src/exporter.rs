@@ -909,7 +909,10 @@ impl ExportManager {
                         req.total_source_duration,
                         false,
                     );
-                    if needs_filter {
+                    // When Input 0 is an ffconcat stream (Smart Cut / Mosaic / multi-segment),
+                    // avoid decoding [0:a] through concatdec (which can emit invalid/huge DTS on AAC);
+                    // instead slice cleanly from the raw source file via atrim + asetpts.
+                    if needs_filter || use_smart_cut || req.kept_segments.len() > 1 {
                         let raw_idx = ensure_raw_source(
                             &mut args,
                             &mut next_input_idx,
@@ -1333,13 +1336,20 @@ impl ExportManager {
 
         let stderr_handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
-            let mut lines = Vec::new();
+            let mut tail = std::collections::VecDeque::with_capacity(64);
+            let mut total_lines: usize = 0;
             while let Ok(Some(line)) = reader.next_line().await {
-                if lines.len() < 80 {
-                    lines.push(line);
+                total_lines += 1;
+                if tail.len() >= 60 {
+                    tail.pop_front();
                 }
+                tail.push_back(line);
             }
-            lines.join("\n")
+            let mut out: Vec<String> = tail.into_iter().collect();
+            if total_lines > 60 {
+                out.insert(0, format!("... (已省略前 {} 行日志，仅保留末尾关键错误) ...", total_lines - 60));
+            }
+            out.join("\n")
         });
 
         let mut reader = BufReader::new(stdout).lines();
@@ -1498,9 +1508,69 @@ impl ExportManager {
         temp_fmt: &str,
         out_path: &Path,
     ) -> Result<(), String> {
-        let encoder = resolve_smart_encoder(&meta.codec_name)
+        let sw_encoder = resolve_smart_encoder(&meta.codec_name)
             .ok_or_else(|| format!("当前编码器暂不支持帧精确切点编码: {}", meta.codec_name))?;
+        let is_10bit = meta_is_10bit(meta);
 
+        // Prefer Apple Silicon VideoToolbox hardware encoding on macOS with automatic software fallback
+        if let Some(hw_encoder) = resolve_hw_smart_encoder(&meta.codec_name, is_10bit) {
+            match self
+                .encode_reencode_clip_with_encoder(
+                    ffmpeg,
+                    req,
+                    meta,
+                    seek_base,
+                    start,
+                    duration,
+                    temp_fmt,
+                    out_path,
+                    hw_encoder,
+                    is_10bit,
+                    true,
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(_) if *self.cancelled.lock() => return Err("导出已由用户取消".into()),
+                Err(hw_err) => {
+                    eprintln!(
+                        "[HDRCut Export] VideoToolbox ({hw_encoder}) fallback to {sw_encoder}: {hw_err}"
+                    );
+                }
+            }
+        }
+
+        self.encode_reencode_clip_with_encoder(
+            ffmpeg,
+            req,
+            meta,
+            seek_base,
+            start,
+            duration,
+            temp_fmt,
+            out_path,
+            sw_encoder,
+            is_10bit,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn encode_reencode_clip_with_encoder(
+        &self,
+        ffmpeg: &Path,
+        req: &ExportRequest,
+        meta: &SmartCutVideoMeta,
+        seek_base: f64,
+        start: f64,
+        duration: f64,
+        temp_fmt: &str,
+        out_path: &Path,
+        encoder: &str,
+        is_10bit: bool,
+        use_hw_decode: bool,
+    ) -> Result<(), String> {
         let fast_seek = (seek_base - 0.5).max(0.0);
         let fine_seek = (start - fast_seek).max(0.0);
 
@@ -1510,6 +1580,10 @@ impl ExportManager {
             "-loglevel".into(),
             "error".into(),
         ];
+
+        if use_hw_decode {
+            crate::ai_tracker::push_hwaccel_decode_args(&mut args);
+        }
 
         // Two-stage accurate seek: instant container jump on 100GB file + frame-exact trim!
         if fast_seek > 0.01 {
@@ -1538,11 +1612,27 @@ impl ExportManager {
         args.push("-c:v".into());
         args.push(encoder.into());
 
-        // Match exact pixel format (10-bit yuv420p10le for HDR, yuv420p for SDR)
-        if let Some(ref pf) = meta.pix_fmt {
-            if !pf.trim().is_empty() {
+        // Match exact pixel format (p010le for 10-bit hevc_videotoolbox, yuv420p10le for libx265, yuv420p for SDR)
+        match encoder {
+            "hevc_videotoolbox" => {
                 args.push("-pix_fmt".into());
-                args.push(pf.clone());
+                args.push(if is_10bit { "p010le" } else { "yuv420p" }.into());
+            }
+            "h264_videotoolbox" => {
+                args.push("-pix_fmt".into());
+                args.push("yuv420p".into());
+            }
+            "prores_videotoolbox" => {
+                args.push("-pix_fmt".into());
+                args.push("yuv422p10le".into());
+            }
+            _ => {
+                if let Some(ref pf) = meta.pix_fmt {
+                    if !pf.trim().is_empty() {
+                        args.push("-pix_fmt".into());
+                        args.push(pf.clone());
+                    }
+                }
             }
         }
 
@@ -1642,6 +1732,46 @@ impl ExportManager {
             "prores_ks" => {
                 args.extend(["-profile:v".into(), "3".into()]);
             }
+            "hevc_videotoolbox" => {
+                args.extend([
+                    "-profile:v".into(),
+                    if is_10bit { "main10" } else { "main" }.into(),
+                    "-q:v".into(),
+                    "78".into(),
+                    "-allow_sw".into(),
+                    "1".into(),
+                    "-frames_before".into(),
+                    "1".into(),
+                    "-frames_after".into(),
+                    "1".into(),
+                ]);
+                if temp_fmt != "matroska" {
+                    args.extend(["-tag:v".into(), "hvc1".into()]);
+                }
+                if let Some(bsf) = build_vt_vui_metadata_bsf(encoder, meta) {
+                    args.extend(["-bsf:v".into(), bsf]);
+                }
+            }
+            "h264_videotoolbox" => {
+                args.extend([
+                    "-profile:v".into(),
+                    "high".into(),
+                    "-q:v".into(),
+                    "78".into(),
+                    "-allow_sw".into(),
+                    "1".into(),
+                    "-frames_before".into(),
+                    "1".into(),
+                    "-frames_after".into(),
+                    "1".into(),
+                ]);
+                if let Some(bsf) = build_vt_vui_metadata_bsf(encoder, meta) {
+                    args.extend(["-bsf:v".into(), bsf]);
+                }
+            }
+            "prores_videotoolbox" => {
+                args.extend(["-profile:v".into(), "3".into(), "-allow_sw".into(), "1".into()]);
+            }
             _ => {}
         }
 
@@ -1723,6 +1853,116 @@ impl ExportManager {
             },
         );
         Err("导出已由用户取消".to_string())
+    }
+}
+
+pub(crate) fn meta_is_10bit(meta: &SmartCutVideoMeta) -> bool {
+    meta.pix_fmt
+        .as_deref()
+        .map(|p| p.contains("10") || p.contains("12") || p.contains("p010"))
+        .unwrap_or(false)
+        || meta
+            .color_transfer
+            .as_deref()
+            .map(|t| t == "smpte2084" || t == "arib-std-b67")
+            .unwrap_or(false)
+}
+
+/// Prefer native Apple Silicon VideoToolbox hardware encoders on macOS when the source codec
+/// & bit depth are natively supported (8-bit/10-bit HEVC HDR10, 8-bit H.264, ProRes).
+pub(crate) fn resolve_hw_smart_encoder(codec_name: &str, is_10bit: bool) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        match codec_name.to_lowercase().as_str() {
+            "hevc" | "h265" => Some("hevc_videotoolbox"),
+            "h264" | "avc" | "avc1" if !is_10bit => Some("h264_videotoolbox"),
+            "prores" => Some("prores_videotoolbox"),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (codec_name, is_10bit);
+        None
+    }
+}
+
+/// Build an FFmpeg `hevc_metadata` / `h264_metadata` bitstream filter string so VideoToolbox
+/// hardware-encoded GOP clips preserve exact VUI color primaries, transfer (PQ/HLG/BT.709),
+/// matrix coefficients, and color range flags for seamless HDR10/SDR lossless splicing.
+pub(crate) fn build_vt_vui_metadata_bsf(encoder: &str, meta: &SmartCutVideoMeta) -> Option<String> {
+    let filter_name = match encoder {
+        "hevc_videotoolbox" => "hevc_metadata",
+        "h264_videotoolbox" => "h264_metadata",
+        _ => return None,
+    };
+
+    let mut kv: Vec<String> = Vec::new();
+    if let Some(cp) = meta.color_primaries.as_deref() {
+        let code = match cp {
+            "bt709" => Some(1),
+            "bt470m" => Some(4),
+            "bt470bg" => Some(5),
+            "smpte170m" => Some(6),
+            "smpte240m" => Some(7),
+            "film" => Some(8),
+            "bt2020" => Some(9),
+            "smpte428" => Some(10),
+            "smpte431" => Some(11),
+            "smpte432" => Some(12),
+            _ => None,
+        };
+        if let Some(c) = code {
+            kv.push(format!("colour_primaries={c}"));
+        }
+    }
+    if let Some(ct) = meta.color_transfer.as_deref() {
+        let code = match ct {
+            "bt709" => Some(1),
+            "smpte170m" => Some(6),
+            "smpte240m" => Some(7),
+            "linear" => Some(8),
+            "iec61966-2-1" => Some(13),
+            "bt2020-10" => Some(14),
+            "bt2020-12" => Some(15),
+            "smpte2084" => Some(16),
+            "arib-std-b67" => Some(18),
+            _ => None,
+        };
+        if let Some(c) = code {
+            kv.push(format!("transfer_characteristics={c}"));
+        }
+    }
+    if let Some(cs) = meta.color_space.as_deref() {
+        let code = match cs {
+            "bt709" => Some(1),
+            "fcc" => Some(4),
+            "bt470bg" => Some(5),
+            "smpte170m" => Some(6),
+            "smpte240m" => Some(7),
+            "bt2020nc" => Some(9),
+            "bt2020c" => Some(10),
+            _ => None,
+        };
+        if let Some(c) = code {
+            kv.push(format!("matrix_coefficients={c}"));
+        }
+    }
+    if let Some(cr) = meta.color_range.as_deref() {
+        let flag = match cr {
+            "pc" | "jpeg" | "full" => Some(1),
+            "tv" | "mpeg" | "limited" => Some(0),
+            _ => None,
+        };
+        if let Some(f) = flag {
+            kv.push(format!("video_full_range_flag={f}"));
+        }
+    }
+
+    if kv.is_empty() {
+        None
+    } else {
+        Some(format!("{filter_name}={}", kv.join(":")))
     }
 }
 
@@ -2734,6 +2974,38 @@ mod tests {
                 assert!((*end - 1560.0).abs() < 0.01);
             }
             _ => panic!("expected untouched CopySource after mosaic"),
+        }
+    }
+
+    #[test]
+    fn test_videotoolbox_vui_metadata_bsf_and_encoder_selection() {
+        let hdr_meta = SmartCutVideoMeta {
+            codec_name: "hevc".into(),
+            width: 3840,
+            height: 2160,
+            pix_fmt: Some("yuv420p10le".into()),
+            color_primaries: Some("bt2020".into()),
+            color_transfer: Some("smpte2084".into()),
+            color_space: Some("bt2020nc".into()),
+            color_range: Some("tv".into()),
+            fps: 60.0,
+            time_base_den: 60000,
+            master_display: None,
+            max_cll: None,
+            format_name: "matroska".into(),
+        };
+        assert!(meta_is_10bit(&hdr_meta));
+        let bsf = build_vt_vui_metadata_bsf("hevc_videotoolbox", &hdr_meta).unwrap();
+        assert_eq!(
+            bsf,
+            "hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9:video_full_range_flag=0"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(resolve_hw_smart_encoder("hevc", true), Some("hevc_videotoolbox"));
+            assert_eq!(resolve_hw_smart_encoder("h264", false), Some("h264_videotoolbox"));
+            assert_eq!(resolve_hw_smart_encoder("h264", true), None);
+            assert_eq!(resolve_hw_smart_encoder("av1", true), None);
         }
     }
 }

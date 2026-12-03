@@ -8,6 +8,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tract_onnx::prelude::*;
+use tract_onnx::tract_core::runtime::Runnable as TractDynRunnable;
 
 use crate::bins::find_binary;
 use crate::mosaic::{
@@ -15,10 +16,61 @@ use crate::mosaic::{
     TrackRequest, TrackResult,
 };
 
-type TractRunnable = Arc<TypedRunnableModel>;
+type TractRunnable = Arc<dyn TractDynRunnable>;
 
 static CACHED_DETECTOR: OnceLock<Mutex<Option<(PathBuf, TractRunnable)>>> = OnceLock::new();
 static CACHED_TRACKER: OnceLock<Mutex<Option<(PathBuf, TractRunnable)>>> = OnceLock::new();
+static ACTIVE_AI_BACKEND: OnceLock<Mutex<String>> = OnceLock::new();
+
+pub fn active_ai_backend() -> String {
+    ACTIVE_AI_BACKEND
+        .get_or_init(|| {
+            Mutex::new(if cfg!(target_os = "macos") {
+                "Apple Metal GPU".to_string()
+            } else {
+                "CPU SIMD".to_string()
+            })
+        })
+        .lock()
+        .clone()
+}
+
+fn set_active_ai_backend(name: &str) {
+    *ACTIVE_AI_BACKEND
+        .get_or_init(|| Mutex::new(name.to_string()))
+        .lock() = name.to_string();
+}
+
+/// Prepare an optimized `TypedModel` on Apple Metal GPU when available on macOS,
+/// falling back gracefully to CPU NEON/AVX SIMD if Metal preparation fails.
+fn prepare_runnable(model: TypedModel, prefer_metal: bool) -> Result<(TractRunnable, &'static str), String> {
+    #[cfg(target_os = "macos")]
+    if prefer_metal {
+        // Touch `tract_metal` directly so the linker keeps its `register_runtime!` inventory entry.
+        let _keep_metal = tract_metal::MetalTransform::default();
+        if let Ok(Some(rt)) = tract_onnx::tract_core::runtime::runtime_for_name("metal") {
+            match rt.prepare(model.clone()) {
+                Ok(boxed) => {
+                    let runnable: TractRunnable = Arc::from(boxed);
+                    set_active_ai_backend("Apple Metal GPU");
+                    return Ok((runnable, "metal"));
+                }
+                Err(err) => {
+                    eprintln!("[HDRCut AI] Metal prepare failed, falling back to CPU: {err}");
+                }
+            }
+        }
+    }
+    let _ = prefer_metal;
+
+    let plan = model
+        .into_optimized()
+        .map_err(|e| format!("优化 AI 模型失败: {e}"))?
+        .into_runnable()
+        .map_err(|e| format!("编译 AI 推理计划失败: {e}"))?;
+    let runnable: TractRunnable = Arc::new(plan);
+    Ok((runnable, "cpu"))
+}
 
 fn detector_cache() -> &'static Mutex<Option<(PathBuf, TractRunnable)>> {
     CACHED_DETECTOR.get_or_init(|| Mutex::new(None))
@@ -43,7 +95,7 @@ pub fn load_detector(path: &Path) -> Result<TractRunnable, String> {
         }
     }
 
-    let model = tract_onnx::onnx()
+    let typed = tract_onnx::onnx()
         .model_for_path(path)
         .map_err(|e| format!("无法解析 YOLO 模型 {}: {e}", path.display()))?
         .with_input_fact(
@@ -51,13 +103,31 @@ pub fn load_detector(path: &Path) -> Result<TractRunnable, String> {
             InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 640, 640)),
         )
         .map_err(|e| format!("YOLO 模型输入维度不匹配: {e}"))?
-        .into_optimized()
-        .map_err(|e| format!("优化 YOLO 模型失败: {e}"))?
-        .into_runnable()
-        .map_err(|e| format!("编译 YOLO 推理计划失败: {e}"))?;
+        .into_typed()
+        .map_err(|e| format!("推导 YOLO 模型维度失败: {e}"))?
+        .into_decluttered()
+        .map_err(|e| format!("精简 YOLO 模型计算图失败: {e}"))?;
+
+    let (model, _backend) = prepare_runnable(typed, true)?;
 
     *detector_cache().lock() = Some((path.to_path_buf(), model.clone()));
     Ok(model)
+}
+
+/// Append Apple Silicon VideoToolbox hardware decoding flags before `-i` on macOS.
+/// Because we do not force a hardware-only output format, FFmpeg automatically falls back
+/// to software decoding for codecs unsupported by VideoToolbox (e.g. VP9, AV1 on M1/M2).
+#[inline]
+pub(crate) fn push_hwaccel_decode_args(args: &mut Vec<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        args.push("-hwaccel".into());
+        args.push("videotoolbox".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = args;
+    }
 }
 
 pub fn load_tracker(path: &Path) -> Result<TractRunnable, String> {
@@ -70,7 +140,7 @@ pub fn load_tracker(path: &Path) -> Result<TractRunnable, String> {
         }
     }
 
-    let model = tract_onnx::onnx()
+    let typed = tract_onnx::onnx()
         .model_for_path(path)
         .map_err(|e| format!("无法解析 VitTrack 模型 {}: {e}", path.display()))?
         .with_input_fact(
@@ -83,10 +153,15 @@ pub fn load_tracker(path: &Path) -> Result<TractRunnable, String> {
             InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 256, 256)),
         )
         .map_err(|e| format!("VitTrack search 输入维度不匹配: {e}"))?
-        .into_optimized()
-        .map_err(|e| format!("优化 VitTrack 模型失败: {e}"))?
-        .into_runnable()
-        .map_err(|e| format!("编译 VitTrack 推理计划失败: {e}"))?;
+        .into_typed()
+        .map_err(|e| format!("推导 VitTrack 模型维度失败: {e}"))?
+        .into_decluttered()
+        .map_err(|e| format!("精简 VitTrack 模型计算图失败: {e}"))?;
+
+    // Benchmarks on Apple Silicon show tiny 700 KB VitTrack runs faster on ARM64 NEON CPU
+    // (~2.7ms/frame) than Metal GPU (~3.7ms/frame due to GPU command-buffer dispatch overhead),
+    // leaving the Metal GPU dedicated to heavy YOLO11 detection & Re-ID (7.3x–9.6x speedup).
+    let (model, _backend) = prepare_runnable(typed, false)?;
 
     *tracker_cache().lock() = Some((path.to_path_buf(), model.clone()));
     Ok(model)
@@ -209,33 +284,38 @@ pub async fn capture_frame(
         find_binary("ffmpeg").ok_or_else(|| "未找到 ffmpeg，无法截取当前视频帧".to_string())?;
     let t = time_sec.max(0.0);
 
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    push_hwaccel_decode_args(&mut args);
+    args.extend([
+        "-ss".into(),
+        format!("{t:.6}"),
+        "-i".into(),
+        input_path.to_string(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-vframes".into(),
+        "1".into(),
+        "-vf".into(),
+        "scale='min(1280,iw)':-2:flags=bilinear,format=yuvj420p".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "mjpeg".into(),
+        "-q:v".into(),
+        "3".into(),
+        "pipe:1".into(),
+    ]);
+
     let mut cmd = Command::new(&ffmpeg);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-ss",
-        &format!("{t:.6}"),
-        "-i",
-        input_path,
-        "-an",
-        "-sn",
-        "-dn",
-        "-vframes",
-        "1",
-        "-vf",
-        "scale='min(1280,iw)':-2:flags=bilinear,format=yuvj420p",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "mjpeg",
-        "-q:v",
-        "3",
-        "pipe:1",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(target_os = "windows")]
     {
@@ -275,32 +355,37 @@ pub async fn detect_objects_at_time(
         find_binary("ffmpeg").ok_or_else(|| "未找到 ffmpeg，无法解码视频帧".to_string())?;
     let t = time_sec.max(0.0);
 
-    // Decode exact 640x640 letterboxed RGB24 frame via ffmpeg
+    // Decode exact 640x640 letterboxed RGB24 frame via ffmpeg (with VideoToolbox hwaccel on macOS)
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    push_hwaccel_decode_args(&mut args);
+    args.extend([
+        "-ss".into(),
+        format!("{t:.6}"),
+        "-i".into(),
+        input_path.to_string(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-vframes".into(),
+        "1".into(),
+        "-vf".into(),
+        "scale=640:640:force_original_aspect_ratio=decrease:flags=bilinear,pad=640:640:(ow-iw)/2:(oh-ih)/2:color=0x727272".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "pipe:1".into(),
+    ]);
+
     let mut cmd = Command::new(&ffmpeg);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-ss",
-        &format!("{t:.6}"),
-        "-i",
-        input_path,
-        "-an",
-        "-sn",
-        "-dn",
-        "-vframes",
-        "1",
-        "-vf",
-        "scale=640:640:force_original_aspect_ratio=decrease:flags=bilinear,pad=640:640:(ow-iw)/2:(oh-ih)/2:color=0x727272",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(target_os = "windows")]
     {
@@ -998,6 +1083,7 @@ async fn decode_rgb_chunk(
         "-loglevel".into(),
         "error".into(),
     ];
+    push_hwaccel_decode_args(&mut args);
     if fast_seek > 0.01 {
         args.extend(["-ss".into(), format!("{fast_seek:.6}")]);
     }
@@ -1154,31 +1240,36 @@ pub async fn track_object(
         },
     );
 
+    let mut fwd_args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    push_hwaccel_decode_args(&mut fwd_args);
+    fwd_args.extend([
+        "-ss".into(),
+        format!("{anchor_time:.6}"),
+        "-t".into(),
+        format!("{fwd_limit:.6}"),
+        "-i".into(),
+        req.input_path.clone(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-vf".into(),
+        format!("fps={sample_fps:.4},scale={work_w}:{work_h}:flags=bilinear"),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "pipe:1".into(),
+    ]);
+
     let mut cmd = Command::new(&ffmpeg);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-ss",
-        &format!("{anchor_time:.6}"),
-        "-t",
-        &format!("{fwd_limit:.6}"),
-        "-i",
-        &req.input_path,
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        &format!("fps={sample_fps:.4},scale={work_w}:{work_h}:flags=bilinear"),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    cmd.args(&fwd_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
 
     #[cfg(target_os = "windows")]
     {
@@ -1733,5 +1824,104 @@ mod tests {
         assert!(score > 0.70, "vittrack self-match score too low: {score}");
         assert!(in_bounds > 0.85, "vittrack in_bounds too low: {in_bounds}");
         assert!(b2.w > 0.05 && b2.h > 0.05);
+    }
+
+    #[test]
+    fn test_benchmark_apple_metal() {
+        if std::env::var("HDRCUT_BENCH_METAL").is_err() {
+            return;
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dir = PathBuf::from(&home).join("Library/Application Support/com.hdrcut.app/ai_models");
+
+        // 1. Benchmark YOLO11s & YOLO11x
+        for name in ["yolo11s.onnx", "yolo11x.onnx"] {
+            let p = dir.join(name);
+            if !p.is_file() {
+                continue;
+            }
+            let typed = tract_onnx::onnx()
+                .model_for_path(&p)
+                .unwrap()
+                .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 640, 640)))
+                .unwrap()
+                .into_typed()
+                .unwrap()
+                .into_decluttered()
+                .unwrap();
+
+            let input = tract_ndarray::Array4::<f32>::from_elem((1, 3, 640, 640), 0.37f32).into_tensor();
+
+            let t0 = std::time::Instant::now();
+            let (cpu_plan, _) = prepare_runnable(typed.clone(), false).unwrap();
+            let cpu_load_ms = t0.elapsed().as_millis();
+            let cpu_out = cpu_plan.run(tvec!(input.clone().into())).unwrap();
+            let t1 = std::time::Instant::now();
+            let _ = cpu_plan.run(tvec!(input.clone().into())).unwrap();
+            let _ = cpu_plan.run(tvec!(input.clone().into())).unwrap();
+            let cpu_ms = t1.elapsed().as_secs_f64() * 1000.0 / 2.0;
+
+            let t2 = std::time::Instant::now();
+            let (metal_plan, backend) = prepare_runnable(typed.clone(), true).unwrap();
+            let metal_load_ms = t2.elapsed().as_millis();
+            let metal_out = metal_plan.run(tvec!(input.clone().into())).unwrap();
+            let t3 = std::time::Instant::now();
+            let _ = metal_plan.run(tvec!(input.clone().into())).unwrap();
+            let _ = metal_plan.run(tvec!(input.clone().into())).unwrap();
+            let metal_ms = t3.elapsed().as_secs_f64() * 1000.0 / 2.0;
+
+            let cpu_v = cpu_out[0].to_plain_array_view::<f32>().unwrap();
+            let met_v = metal_out[0].to_plain_array_view::<f32>().unwrap();
+            let max_diff = cpu_v
+                .iter()
+                .zip(met_v.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+
+            println!(
+                "[BENCH {name}] CPU: load={cpu_load_ms}ms infer={cpu_ms:.1}ms | {backend}: load={metal_load_ms}ms infer={metal_ms:.1}ms | speedup={:.2}x | max_diff={max_diff:.5}",
+                cpu_ms / metal_ms.max(0.01)
+            );
+        }
+
+        // 2. Benchmark VitTrack
+        let trk_p = dir.join("vittrack.onnx");
+        if trk_p.is_file() {
+            let typed = tract_onnx::onnx()
+                .model_for_path(&trk_p)
+                .unwrap()
+                .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 128, 128)))
+                .unwrap()
+                .with_input_fact(1, InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 256, 256)))
+                .unwrap()
+                .into_typed()
+                .unwrap()
+                .into_decluttered()
+                .unwrap();
+
+            let tpl = tract_ndarray::Array4::<f32>::from_elem((1, 3, 128, 128), 0.25f32).into_tensor();
+            let sch = tract_ndarray::Array4::<f32>::from_elem((1, 3, 256, 256), 0.25f32).into_tensor();
+
+            let (cpu_plan, _) = prepare_runnable(typed.clone(), false).unwrap();
+            let _ = cpu_plan.run(tvec!(tpl.clone().into(), sch.clone().into())).unwrap();
+            let t1 = std::time::Instant::now();
+            for _ in 0..10 {
+                let _ = cpu_plan.run(tvec!(tpl.clone().into(), sch.clone().into())).unwrap();
+            }
+            let cpu_ms = t1.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
+            let (metal_plan, backend) = prepare_runnable(typed.clone(), true).unwrap();
+            let _ = metal_plan.run(tvec!(tpl.clone().into(), sch.clone().into())).unwrap();
+            let t2 = std::time::Instant::now();
+            for _ in 0..10 {
+                let _ = metal_plan.run(tvec!(tpl.clone().into(), sch.clone().into())).unwrap();
+            }
+            let metal_ms = t2.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
+            println!(
+                "[BENCH vittrack.onnx] CPU: infer={cpu_ms:.2}ms | {backend}: infer={metal_ms:.2}ms | speedup={:.2}x",
+                cpu_ms / metal_ms.max(0.01)
+            );
+        }
     }
 }

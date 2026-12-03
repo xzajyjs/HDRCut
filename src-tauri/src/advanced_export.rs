@@ -713,6 +713,10 @@ pub async fn run_advanced_export(
                         args.push("-colorspace".into());
                         args.push(cs.clone());
                     }
+                    if let Some(bsf) = crate::exporter::build_vt_vui_metadata_bsf(encoder, vm) {
+                        args.push("-bsf:v".into());
+                        args.push(bsf);
+                    }
                 }
             }
         };
@@ -1514,13 +1518,20 @@ async fn run_ffmpeg_pass(
 
     let stderr_handle = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
-        let mut lines = Vec::new();
+        let mut tail = std::collections::VecDeque::with_capacity(64);
+        let mut total_lines: usize = 0;
         while let Ok(Some(line)) = reader.next_line().await {
-            if lines.len() < 80 {
-                lines.push(line);
+            total_lines += 1;
+            if tail.len() >= 60 {
+                tail.pop_front();
             }
+            tail.push_back(line);
         }
-        lines.join("\n")
+        let mut out: Vec<String> = tail.into_iter().collect();
+        if total_lines > 60 {
+            out.insert(0, format!("... (已省略前 {} 行日志，仅保留末尾关键错误) ...", total_lines - 60));
+        }
+        out.join("\n")
     });
 
     let mut reader = BufReader::new(stdout).lines();
