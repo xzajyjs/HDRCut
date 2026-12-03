@@ -2,13 +2,14 @@
 
 <img src="src-tauri/icons/app-icon.png" width="84" alt="HDRCut logo" />
 
-# HDRCut 2.0
+# HDRCut 2.1
 
-**Lightweight, blazing-fast lossless SDR & HDR video cutter with local AI dynamic object mosaic.**
+**Lightweight, blazing-fast lossless SDR & HDR video cutter with local SAM 2.1 pixel-accurate dynamic object mosaic.**
 
 A sleek, native desktop workstation for everyday **SDR** clips and 100GB+ 4K **HDR** recordings.
-Powered by Rust, Tauri v2, embedded `libmpv`, `FFmpeg`, and a pure-Rust `tract-onnx` local AI engine —
-featuring **AI moving-object detection & auto-tracking mosaic**, **real-time GPU 2D Gaussian blur / pixelation preview**,
+Powered by Rust, Tauri v2, embedded `libmpv`, `FFmpeg`, and pure-Rust `tract-metal` / `tract-onnx` local AI inference —
+featuring **SAM 2.1 Tiny Click-to-Track & Pixel-Accurate Silhouette Censoring**, **Anchor-Frame Open-Vocabulary Text Search**,
+**Apple Silicon Metal GPU + VideoToolbox hardware acceleration**, **real-time GPU 60 FPS preview**,
 **frame-accurate lossless cutting**, **multi-track waveform audio timeline & live mixing**,
 **subtitle workstation**, **advanced transcoding**, **`.hdrcut` project workspaces**, and **in-app auto-updates**.
 
@@ -20,23 +21,21 @@ featuring **AI moving-object detection & auto-tracking mosaic**, **real-time GPU
 
 **English** · [简体中文](README.zh-CN.md)
 
-[New in 2.0: AI Dynamic Mosaic](#whats-new-in-hdrcut-20--local-ai-dynamic-object-mosaic) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [How It Works](#how-it-works) · [Shortcuts](#keyboard-shortcuts) · [Development](#development) · [Changelog](CHANGELOG.md)
+[New in 2.1: SAM 2.1 & Text Search](#whats-new-in-hdrcut-21--sam-21-pixel-accurate-mosaic--text-search) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [How It Works](#how-it-works) · [Shortcuts](#keyboard-shortcuts) · [Development](#development) · [Changelog](CHANGELOG.md)
 
 </div>
 
 ---
 
-## What's New in HDRCut 2.0 — Local AI Dynamic Object Mosaic
+## What's New in HDRCut 2.1 — SAM 2.1 Pixel-Accurate Mosaic & Text Search
 
-Censor moving people, faces, vehicles, license plates, or logos in seconds — **100% locally offline** with zero cloud uploads and zero external C++ runtime bloat:
+Censor moving people, faces, vehicles, license plates, phone screens, signs, or logos in seconds — **100% locally offline** with pure-Rust Apple Silicon Metal GPU acceleration and zero external C++ runtime bloat:
 
-- **1-Click AI Object Detection & Arbitrary Manual Box Drawing.** Pause on any frame and click **AI Detect Objects** to highlight people, cars, trucks, phones, and 80 COCO classes right on the frame — click to lock on, or use **Draw Box** to box any custom region (face, plate, logo) with live WYSIWYG handles.
-- **5 Selectable Local AI Model Tiers (Fast → Studio Precision).** Built-in **Model Manager** lets you freely download on demand, switch, locally import (`.onnx`), or delete models to reclaim disk space:
-  - **Ultra Fast (`YOLO11n`, ~10 MB)** · **Balanced (`YOLO11s`, ~36 MB)** · **Accurate (`YOLO11m`, ~77 MB)** · **High Precision (`YOLO11l`, ~97 MB)** · **Ultra Studio (`YOLO11x`, ~218 MB)** — paired with the ultra-fast **VitTrack (~0.7 MB)** visual core.
-  - Balanced through Ultra tiers automatically engage **Hybrid VitTrack + Periodic YOLO Appearance Re-ID Re-Anchoring** to stay locked across rapid motion and pose changes while strictly guarding against cross-object jumps.
-- **Bidirectional & Forward Tracking Until Frame Exit.** Track backward to entry + forward until exit (or forward-only), with automatic termination when the object leaves the frame or a scene cut occurs. Fine-tune any single frame or **Re-track Forward** from a corrected anchor, and rename every mosaic block inline.
-- **Real GPU 60 FPS Live Preview (True 2D Gaussian Blur & Pixelation).** Choose **Pixelate**, **Gaussian Blur**, or **Solid Bar** in **Rectangle** or **Ellipse** shapes with adjustable **Strength**, **Edge Feather**, and **Box Padding**. On macOS Apple Silicon, a built-in 2-pass separable OpenGL 3.2 Core shader (`GL_RGBA16F` float FBO) blurs and pixelates real video pixels live at 60 FPS without disturbing 4K HDR EDR passthrough.
-- **Smart Local 10-bit HDR Re-Encode Export.** Adding a 15-second moving mosaic to a 30-minute 4K HDR movie? Only the keyframe-aligned GOPs containing active mosaics undergo 8-bit SDR / 10-bit HDR (`yuv420p10le` PQ/HLG/BT.2020) planar YUV rendering — the remaining 99% of your video streams straight through with **`-c:v copy` (100% lossless, zero re-encode)**!
+- **Click-to-Track Any Object (`SAM 2.1 Tiny`, ~79 MB, Apache-2.0).** Minimalist one-button workflow: click **Click to Track**, left-click positive (`+`) / right-click negative (`-`) points on *any* object (not limited to COCO 80 classes) for instant **~8 ms** cached silhouette refinement on Metal GPU.
+- **Official SAM 2.1 Video Memory Bank Tracking.** Runs the full 7-frame spatial memory bank + 16 object pointers with in-graph occlusion gating (`~11 FPS` on Apple Silicon Metal GPU), staying rock-solid across turning, occlusions, and crowds, with bidirectional / forward tracking, scene-cut auto-stop, and timeline left/right edge trimming.
+- **Pixel-Accurate Silhouette Censoring (`Contour` / `Rect` / `Ellipse`).** Renders real video pixels with pixel-exact silhouette **Pixelate**, **Gaussian Blur**, or **Solid Fill** at **60 FPS** in live 4K HDR GPU preview (`GL_R8` GPU mask atlas + `GL_RGBA16F` float FBO) and in **8-bit SDR / 10-bit HDR (`yuv420p10le`)** VideoToolbox-accelerated exports.
+- **Anchor-Frame Open-Vocabulary Text Semantic Search (`CLIP + YOLO-World v2`).** Type arbitrary English or Chinese keywords (e.g. `license plate`, `face`, `road sign`, `车牌`, `人脸`, `穿红衣服的人`) right in the Mosaic panel to locate targets in ~25 ms and hand them straight to SAM 2.1 for contour tracking.
+- **Apple Silicon Metal GPU & VideoToolbox Hardware Acceleration.** Pure-Rust `tract-metal` runs SAM 2.1, CLIP, YOLO-World, and YOLO11 natively on Apple Silicon GPU, paired with VideoToolbox hardware decode/encode and VUI HDR10/HLG metadata preservation.
 
 ---
 
