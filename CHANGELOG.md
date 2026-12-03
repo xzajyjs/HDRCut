@@ -7,6 +7,22 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.0.4] - 2026-12-03
+
+### English
+- **Direct Left & Right Edge Trimming on Timeline Mosaic (`FX`) Tracks**:
+  - Added draggable left (`In`) and right (`Out`) trim handles on every mosaic clip in the multi-track timeline `FX` lane, matching audio track edge trimming while intentionally disallowing whole-clip horizontal shifting so tracked object timing never drifts out of sync.
+  - Non-destructive trimming: dragging inward hides leading/trailing frames without deleting underlying AI-tracked keyframes, dragging back out restores them smoothly (with magnetic snapping to playhead, cut edges, and original tracked bounds), and dragging live-scrubs `libmpv` to the exact boundary frame.
+  - Added a floating live timecode pill (`In` / `Out`) readable even on short clips at 1x zoom, adaptive edge handle hit zones for narrow clips, single-step Undo/Redo support, and a one-click reset button in the `FX` lane header to restore a trimmed mosaic track to its original tracked span.
+
+### 中文
+- **时间轴打码轨（`FX`）支持两端直接拖动裁剪**：
+  - 为多轨道时间轴 `FX` 打码轨中的每个打码块新增左右两端裁剪手柄（支持像音轨一样直接拖拉开头 `In` / 结尾 `Out`，且严格不支持整体拖动平移时间轴位置，避免追踪关键帧与画面错位）。
+  - **非破坏性裁剪与实时帧预览**：向内裁剪不会销毁底层 AI 追踪关键帧，随时可向外拉回恢复；拖动时自动吸附播放头、剪辑边界及原始追踪起止点，并实时联动视频预览定位至精确起止帧，支持单步撤销/重做（`Cmd/Ctrl + Z`）。
+  - 针对长视频下较窄的打码块优化了边缘抓手热区与悬浮实时时间码气泡，并在 `FX` 轨头新增一键复位按钮，可将已裁剪的打码轨快速还原至原始追踪起止区间。
+
+---
+
 ## [2.0.3] - 2026-12-02
 
 ### English

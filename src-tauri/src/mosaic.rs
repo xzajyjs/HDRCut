@@ -435,4 +435,67 @@ mod tests {
         let m = merge_time_windows(vec![(5.0, 8.0), (1.0, 3.0), (3.1, 4.5), (7.5, 10.0)], 0.2);
         assert_eq!(m, vec![(1.0, 4.5), (5.0, 10.0)]);
     }
+
+    #[test]
+    fn test_mosaic_track_non_destructive_edge_trimming() {
+        let mut track = MosaicTrack {
+            id: "m_trim".into(),
+            name: "人物 #1".into(),
+            class_label: Some("person".into()),
+            enabled: true,
+            style: "blur".into(),
+            shape: "rect".into(),
+            intensity: 60.0,
+            feather: 15.0,
+            padding: 0.0,
+            solid_color: "#000000".into(),
+            start_time: 2.0,
+            end_time: 8.0,
+            keyframes: vec![
+                MosaicKeyframe {
+                    time: 2.0,
+                    x: 0.1,
+                    y: 0.2,
+                    w: 0.2,
+                    h: 0.3,
+                    confidence: 0.95,
+                    is_manual: false,
+                },
+                MosaicKeyframe {
+                    time: 5.0,
+                    x: 0.4,
+                    y: 0.2,
+                    w: 0.2,
+                    h: 0.3,
+                    confidence: 0.95,
+                    is_manual: false,
+                },
+                MosaicKeyframe {
+                    time: 8.0,
+                    x: 0.7,
+                    y: 0.2,
+                    w: 0.2,
+                    h: 0.3,
+                    confidence: 0.95,
+                    is_manual: false,
+                },
+            ],
+        };
+
+        // Trim both head & tail inward without mutating keyframes
+        track.start_time = 3.5;
+        track.end_time = 6.5;
+        assert!(track.sample_box(2.5).is_none());
+        assert!(track.sample_box(7.5).is_none());
+        let mid = track.sample_box(5.0).expect("interior remains active");
+        assert!((mid.x - 0.4).abs() < 1e-6);
+
+        // Extend outward beyond tracked keyframes: clamps smoothly to first/last keyframe box
+        track.start_time = 0.5;
+        track.end_time = 10.0;
+        let held_head = track.sample_box(1.0).expect("extended head holds first keyframe");
+        assert!((held_head.x - 0.1).abs() < 1e-6);
+        let held_tail = track.sample_box(9.0).expect("extended tail holds last keyframe");
+        assert!((held_tail.x - 0.7).abs() < 1e-6);
+    }
 }

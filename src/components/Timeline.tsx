@@ -68,6 +68,11 @@ interface TimelineProps {
   onPreviewAudioTrack: (mpvAid: number) => void;
   onPreviewMixedTrack: (mix: MixedAudioTrackConfig) => void;
   onSelectMosaicTrack?: (id: string, jumpToStart?: boolean) => void;
+  onUpdateMosaicTrackTimeline?: (
+    id: string,
+    patch: Partial<Pick<MosaicTrack, 'startTime' | 'endTime'>>,
+    isLiveDrag?: boolean
+  ) => void;
 }
 
 type VideoDragMode =
@@ -83,6 +88,19 @@ type AudioDragState = {
   origTrimStart: number;
   origTrimEnd: number;
   srcDur: number;
+};
+
+type MosaicDragState = {
+  trackId: string;
+  mode: 'trim-start' | 'trim-end';
+  startClientX: number;
+  origStart: number;
+  origEnd: number;
+  origKfStart: number | null;
+  origKfEnd: number | null;
+  origPlayhead: number;
+  hasRecordedHistory: boolean;
+  lastEdgeTime: number;
 };
 
 const TRACK_HEADER_W = 168;
@@ -210,6 +228,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   onPreviewAudioTrack,
   onPreviewMixedTrack,
   onSelectMosaicTrack,
+  onUpdateMosaicTrackTimeline,
 }) => {
   const { t } = useI18n();
   const rulerCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -224,9 +243,17 @@ export const Timeline: React.FC<TimelineProps> = ({
     trackId: string;
     label: string;
   } | null>(null);
+  const [activeMosaicDrag, setActiveMosaicDrag] = useState<{
+    trackId: string;
+    mode: 'trim-start' | 'trim-end';
+    label: string;
+    edgeTime: number;
+  } | null>(null);
 
   const videoDragRef = useRef<VideoDragMode | null>(null);
   const audioDragRef = useRef<AudioDragState | null>(null);
+  const mosaicDragRef = useRef<MosaicDragState | null>(null);
+  const mosaicJustDraggedRef = useRef(false);
   const lastSeekRef = useRef(0);
 
   const viewDuration = duration > 0 ? duration / zoom : 1;
@@ -254,7 +281,14 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   // Auto-follow playhead while zoomed in
   useEffect(() => {
-    if (zoom <= 1 || duration <= 0 || videoDragRef.current || audioDragRef.current) return;
+    if (
+      zoom <= 1 ||
+      duration <= 0 ||
+      videoDragRef.current ||
+      audioDragRef.current ||
+      mosaicDragRef.current
+    )
+      return;
     if (currentTime > clampedViewStart + viewDuration * 0.96 || currentTime < clampedViewStart) {
       const next = Math.min(maxViewStart, Math.max(0, currentTime - viewDuration * 0.2));
       setViewStart(next);
@@ -709,6 +743,124 @@ export const Timeline: React.FC<TimelineProps> = ({
     };
   };
 
+  // Global window pointer listeners for smooth Mosaic Track left/right edge-trimming (no whole-clip move)
+  useEffect(() => {
+    const MIN_MOSAIC_DUR = 0.05;
+
+    const onWinMove = (e: PointerEvent) => {
+      const st = mosaicDragRef.current;
+      if (!st || duration <= 0 || usableWidth <= 0 || !onUpdateMosaicTrackTimeline) return;
+      const dx = e.clientX - st.startClientX;
+      if (!st.hasRecordedHistory && Math.abs(dx) >= 2) {
+        onUpdateMosaicTrackTimeline(st.trackId, {}, false);
+        st.hasRecordedHistory = true;
+      }
+
+      const deltaSec = (dx / usableWidth) * viewDuration;
+      const snapSec = (6 / usableWidth) * viewDuration;
+      const snapTargets = [0, st.origPlayhead, duration];
+      if (st.origKfStart !== null) snapTargets.push(st.origKfStart);
+      if (st.origKfEnd !== null) snapTargets.push(st.origKfEnd);
+      for (const r of ranges) {
+        snapTargets.push(r.start, r.end);
+      }
+      const snapToTargets = (val: number) => {
+        for (const tgt of snapTargets) {
+          if (Math.abs(val - tgt) <= snapSec) return tgt;
+        }
+        return val;
+      };
+
+      if (st.mode === 'trim-start') {
+        const maxStart = Math.max(0, st.origEnd - MIN_MOSAIC_DUR);
+        const rawStart = Math.min(maxStart, Math.max(0, st.origStart + deltaSec));
+        const snapped = Math.min(maxStart, Math.max(0, snapToTargets(rawStart)));
+        const rounded = Math.round(snapped * 100) / 100;
+        st.lastEdgeTime = rounded;
+        setActiveMosaicDrag({
+          trackId: st.trackId,
+          mode: 'trim-start',
+          label: `In ${formatTimecode(rounded, true)}`,
+          edgeTime: rounded,
+        });
+        onUpdateMosaicTrackTimeline(st.trackId, { startTime: rounded }, true);
+        throttledSeek(rounded, false);
+      } else {
+        const minEnd = Math.min(duration, st.origStart + MIN_MOSAIC_DUR);
+        const rawEnd = Math.min(duration, Math.max(minEnd, st.origEnd + deltaSec));
+        const snapped = Math.min(duration, Math.max(minEnd, snapToTargets(rawEnd)));
+        const rounded = Math.round(snapped * 100) / 100;
+        st.lastEdgeTime = rounded;
+        setActiveMosaicDrag({
+          trackId: st.trackId,
+          mode: 'trim-end',
+          label: `Out ${formatTimecode(rounded, true)}`,
+          edgeTime: rounded,
+        });
+        onUpdateMosaicTrackTimeline(st.trackId, { endTime: rounded }, true);
+        throttledSeek(rounded, false);
+      }
+    };
+
+    const onWinUp = () => {
+      const st = mosaicDragRef.current;
+      if (!st) return;
+      mosaicDragRef.current = null;
+      setActiveMosaicDrag(null);
+      if (st.hasRecordedHistory) {
+        onSeek(st.lastEdgeTime, true);
+      }
+      window.setTimeout(() => {
+        mosaicJustDraggedRef.current = false;
+      }, 0);
+    };
+
+    window.addEventListener('pointermove', onWinMove);
+    window.addEventListener('pointerup', onWinUp);
+    window.addEventListener('pointercancel', onWinUp);
+    return () => {
+      window.removeEventListener('pointermove', onWinMove);
+      window.removeEventListener('pointerup', onWinUp);
+      window.removeEventListener('pointercancel', onWinUp);
+    };
+  }, [duration, usableWidth, viewDuration, ranges, onUpdateMosaicTrackTimeline, throttledSeek, onSeek]);
+
+  const startMosaicTrimDrag = (
+    e: React.PointerEvent,
+    mt: MosaicTrack,
+    mode: 'trim-start' | 'trim-end'
+  ) => {
+    if (duration <= 0 || !onUpdateMosaicTrackTimeline) return;
+    e.stopPropagation();
+    e.preventDefault();
+    onSkimEnd(false);
+    onSelectMosaicTrack?.(mt.id, false);
+    const kfs = mt.keyframes || [];
+    const origKfStart = kfs.length > 0 ? kfs[0].time : null;
+    const origKfEnd = kfs.length > 0 ? kfs[kfs.length - 1].time : null;
+    const edgeTime = mode === 'trim-start' ? mt.startTime : mt.endTime;
+
+    mosaicJustDraggedRef.current = true;
+    mosaicDragRef.current = {
+      trackId: mt.id,
+      mode,
+      startClientX: e.clientX,
+      origStart: mt.startTime,
+      origEnd: mt.endTime,
+      origKfStart,
+      origKfEnd,
+      origPlayhead: currentTime,
+      hasRecordedHistory: false,
+      lastEdgeTime: edgeTime,
+    };
+    setActiveMosaicDrag({
+      trackId: mt.id,
+      mode,
+      label: `${mode === 'trim-start' ? 'In' : 'Out'} ${formatTimecode(edgeTime, true)}`,
+      edgeTime,
+    });
+  };
+
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (duration <= 0) return;
     // Allow plain vertical scrolling inside track list if Ctrl/Meta isn't held and tracks overflow
@@ -732,7 +884,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   };
 
   const handleTrackSurfaceHover = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (duration <= 0 || audioDragRef.current) return;
+    if (duration <= 0 || audioDragRef.current || mosaicDragRef.current) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const sec = xToTime(x);
@@ -743,7 +895,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   };
 
   const handleTrackSurfaceBackgroundClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (duration <= 0 || audioDragRef.current) return;
+    if (duration <= 0 || audioDragRef.current || mosaicDragRef.current || mosaicJustDraggedRef.current)
+      return;
     const rect = e.currentTarget.getBoundingClientRect();
     const sec = xToTime(e.clientX - rect.left);
     if (skimmingEnabled) {
@@ -871,7 +1024,12 @@ export const Timeline: React.FC<TimelineProps> = ({
         onWheel={handleWheel}
         onMouseLeave={() => {
           setHoverTime(null);
-          if (skimmingEnabled && !videoDragRef.current && !audioDragRef.current) {
+          if (
+            skimmingEnabled &&
+            !videoDragRef.current &&
+            !audioDragRef.current &&
+            !mosaicDragRef.current
+          ) {
             onSkimEnd(true);
           }
         }}
@@ -886,6 +1044,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             {duration > 0 && (
               <span className="font-mono-num text-[9px] text-zinc-500">
                 1V · {audioTracks.length}A{mixedTracks.length > 0 ? ` · ${mixedTracks.length}M` : ''}
+                {mosaicTracks.length > 0 ? ` · ${mosaicTracks.length}FX` : ''}
               </span>
             )}
           </div>
@@ -1345,63 +1504,216 @@ export const Timeline: React.FC<TimelineProps> = ({
               );
             })}
 
-          {/* Dynamic Object Mosaic FX Lane (v2.0) */}
-          {duration > 0 && mosaicTracks.length > 0 && (
-            <div className="flex h-[32px] border-t border-white/[0.06] bg-[#0e0c14]">
-              <div
-                style={{ width: `${TRACK_HEADER_W}px` }}
-                className="shrink-0 px-2.5 flex items-center justify-between gap-1.5 border-r border-white/[0.07] bg-[#120f1c]"
-              >
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold font-mono shrink-0">
-                    FX
-                  </span>
-                  <ScanSearch className="w-3 h-3 text-amber-400 shrink-0" />
-                  <span className="text-[10px] font-medium text-amber-200/90 truncate">
-                    {t('mosaic.timelineLane')}
-                  </span>
-                </div>
-                <span className="text-[9px] font-mono text-zinc-500 shrink-0">
-                  {mosaicTracks.filter((m) => m.enabled).length}
-                </span>
-              </div>
+          {/* Dynamic Object Mosaic FX Lane (v2.0 — supports left/right edge trimming, no whole-clip shift) */}
+          {duration > 0 && mosaicTracks.length > 0 && (() => {
+            const selMosaic =
+              mosaicTracks.find((m) => m.id === selectedMosaicId) ??
+              (mosaicTracks.length === 1 ? mosaicTracks[0] : null);
+            const selKfs = selMosaic?.keyframes || [];
+            const selKfStart = selKfs.length > 0 ? selKfs[0].time : null;
+            const selKfEnd = selKfs.length > 0 ? selKfs[selKfs.length - 1].time : null;
+            const selCanResetTrim = Boolean(
+              selMosaic &&
+                onUpdateMosaicTrackTimeline &&
+                selKfStart !== null &&
+                selKfEnd !== null &&
+                (Math.abs(selMosaic.startTime - selKfStart) > 0.05 ||
+                  Math.abs(selMosaic.endTime - selKfEnd) > 0.05)
+            );
 
-              <div
-                className="flex-1 min-w-0 relative overflow-hidden bg-[#0c0a12]"
-                onMouseMove={handleTrackSurfaceHover}
-                onClick={handleTrackSurfaceBackgroundClick}
-              >
-                {mosaicTracks.map((mt) => {
-                  const mx1 = Math.max(0, timeToX(mt.startTime));
-                  const mx2 = Math.min(trackWidth, timeToX(mt.endTime));
-                  const mw = Math.max(8, mx2 - mx1);
-                  if (mx2 < 0 || mx1 > trackWidth) return null;
-                  const isSel = selectedMosaicId === mt.id;
-                  return (
-                    <button
-                      key={mt.id}
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSelectMosaicTrack?.(mt.id, true);
-                      }}
-                      style={{ left: `${mx1}px`, width: `${mw}px` }}
-                      title={`${mt.name} (${formatTimecode(mt.startTime, false)} → ${formatTimecode(mt.endTime, false)})`}
-                      className={`absolute top-1 bottom-1 rounded-md border px-1.5 flex items-center text-[10px] font-medium truncate cursor-pointer transition-all ${
-                        !mt.enabled
-                          ? 'bg-zinc-700/30 border-zinc-600/40 text-zinc-500 opacity-50'
-                          : isSel
-                          ? 'bg-amber-500/35 border-amber-300 text-amber-50 shadow-[0_0_10px_rgba(251,191,36,0.35)] z-20'
-                          : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/50 text-amber-200 z-10'
-                      }`}
-                    >
-                      <span className="truncate">{mt.name}</span>
-                    </button>
-                  );
-                })}
+            return (
+              <div className="flex h-[36px] border-t border-white/[0.06] bg-[#0e0c14]">
+                <div
+                  style={{ width: `${TRACK_HEADER_W}px` }}
+                  className="shrink-0 px-2.5 flex items-center justify-between gap-1.5 border-r border-white/[0.07] bg-[#120f1c]"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold font-mono shrink-0">
+                      FX
+                    </span>
+                    <ScanSearch className="w-3 h-3 text-amber-400 shrink-0" />
+                    <span className="text-[10px] font-medium text-amber-200/90 truncate">
+                      {t('mosaic.timelineLane')}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {selCanResetTrim && selMosaic && selKfStart !== null && selKfEnd !== null && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateMosaicTrackTimeline?.(
+                            selMosaic.id,
+                            {
+                              startTime: Math.round(selKfStart * 100) / 100,
+                              endTime: Math.round(selKfEnd * 100) / 100,
+                            },
+                            false
+                          )
+                        }
+                        className="h-4 px-1 rounded bg-white/[0.05] hover:bg-amber-500/25 text-zinc-400 hover:text-amber-200 flex items-center cursor-pointer transition-colors"
+                        title={t('tl.mosaicResetTrimTitle')}
+                      >
+                        <RotateCcw className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                    <span className="text-[9px] font-mono text-zinc-500 shrink-0">
+                      {mosaicTracks.filter((m) => m.enabled).length}
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  className="flex-1 min-w-0 relative overflow-hidden bg-[#0c0a12]"
+                  onMouseMove={handleTrackSurfaceHover}
+                  onClick={handleTrackSurfaceBackgroundClick}
+                >
+                  {mosaicTracks.map((mt) => {
+                    const rawX1 = timeToX(mt.startTime);
+                    const rawX2 = timeToX(mt.endTime);
+                    if (rawX2 < -6 || rawX1 > trackWidth + 6) return null;
+                    const mx1 = Math.max(0, rawX1);
+                    const mx2 = Math.min(trackWidth, rawX2);
+                    const mw = Math.max(14, mx2 - mx1);
+                    const isSel = selectedMosaicId === mt.id;
+                    const isDraggingThis = activeMosaicDrag?.trackId === mt.id;
+                    const isDraggingStart =
+                      isDraggingThis && activeMosaicDrag?.mode === 'trim-start';
+                    const isDraggingEnd =
+                      isDraggingThis && activeMosaicDrag?.mode === 'trim-end';
+                    const isNarrow = mw < 28;
+
+                    return (
+                      <div
+                        key={mt.id}
+                        style={{ left: `${mx1}px`, width: `${mw}px` }}
+                        className={`group/mosaic absolute top-1 bottom-1 select-none ${
+                          isDraggingThis ? 'z-30' : isSel ? 'z-20' : 'z-10'
+                        }`}
+                      >
+                        {/* Clickable clip body (select + seek to start; intentionally no whole-clip move) */}
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (mosaicJustDraggedRef.current) return;
+                            onSelectMosaicTrack?.(mt.id, true);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectMosaicTrack?.(mt.id, true);
+                            }
+                          }}
+                          title={`${mt.name} (${formatTimecode(mt.startTime, false)} → ${formatTimecode(mt.endTime, false)})`}
+                          className={`absolute inset-0 rounded-md border px-2 flex items-center justify-between gap-1 text-[10px] font-medium overflow-hidden cursor-pointer transition-colors ${
+                            !mt.enabled
+                              ? 'bg-zinc-700/30 border-zinc-600/40 text-zinc-500 opacity-50'
+                              : isSel || isDraggingThis
+                              ? 'bg-amber-500/35 border-amber-300 text-amber-50 shadow-[0_0_10px_rgba(251,191,36,0.35)]'
+                              : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/50 text-amber-200'
+                          }`}
+                        >
+                          <span className="truncate pointer-events-none">{mt.name}</span>
+                          {mw >= 92 && (
+                            <span className="text-[9px] font-mono-num text-amber-100/75 shrink-0 pointer-events-none">
+                              {formatTimecode(Math.max(0, mt.endTime - mt.startTime), false)}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Left Edge Trim Handle */}
+                        {onUpdateMosaicTrackTimeline && rawX1 >= -2 && (
+                          <div
+                            onPointerDown={(e) => startMosaicTrimDrag(e, mt, 'trim-start')}
+                            onClick={(e) => e.stopPropagation()}
+                            title={t('tl.mosaicTrimStartTitle')}
+                            className={`absolute top-0 bottom-0 cursor-ew-resize z-20 flex items-stretch justify-start transition-colors ${
+                              isNarrow
+                                ? '-left-[4px] w-[7px]'
+                                : 'left-0 w-2 rounded-l-md'
+                            } ${
+                              isDraggingStart
+                                ? 'bg-amber-200/95'
+                                : isNarrow
+                                ? 'hover:bg-amber-300/30'
+                                : 'bg-amber-300/40 hover:bg-amber-200/90'
+                            }`}
+                          >
+                            {isNarrow && (
+                              <span
+                                className={`ml-[3px] w-[3px] rounded-l-md transition-colors ${
+                                  isDraggingStart
+                                    ? 'bg-amber-200'
+                                    : 'bg-amber-300/60 group-hover/mosaic:bg-amber-200'
+                                }`}
+                              />
+                            )}
+                          </div>
+                        )}
+
+                        {/* Right Edge Trim Handle */}
+                        {onUpdateMosaicTrackTimeline && rawX2 <= trackWidth + 2 && (
+                          <div
+                            onPointerDown={(e) => startMosaicTrimDrag(e, mt, 'trim-end')}
+                            onClick={(e) => e.stopPropagation()}
+                            title={t('tl.mosaicTrimEndTitle')}
+                            className={`absolute top-0 bottom-0 cursor-ew-resize z-20 flex items-stretch justify-end transition-colors ${
+                              isNarrow
+                                ? '-right-[4px] w-[7px]'
+                                : 'right-0 w-2 rounded-r-md'
+                            } ${
+                              isDraggingEnd
+                                ? 'bg-amber-200/95'
+                                : isNarrow
+                                ? 'hover:bg-amber-300/30'
+                                : 'bg-amber-300/40 hover:bg-amber-200/90'
+                            }`}
+                          >
+                            {isNarrow && (
+                              <span
+                                className={`mr-[3px] w-[3px] rounded-r-md transition-colors ${
+                                  isDraggingEnd
+                                    ? 'bg-amber-200'
+                                    : 'bg-amber-300/60 group-hover/mosaic:bg-amber-200'
+                                }`}
+                              />
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* Floating Live Trim Timecode Pill (always legible even on narrow clips) */}
+                  {activeMosaicDrag && (() => {
+                    const edgeX = timeToX(activeMosaicDrag.edgeTime);
+                    const badgeW = 104;
+                    const preferredX =
+                      activeMosaicDrag.mode === 'trim-start'
+                        ? edgeX - badgeW - 8 >= 4
+                          ? edgeX - badgeW - 8
+                          : edgeX + 8
+                        : edgeX + 8 + badgeW <= trackWidth - 4
+                        ? edgeX + 8
+                        : edgeX - badgeW - 8;
+                    const clampedLeft = Math.max(
+                      4,
+                      Math.min(Math.max(4, trackWidth - badgeW - 4), preferredX)
+                    );
+                    return (
+                      <div
+                        style={{ left: `${clampedLeft}px` }}
+                        className="pointer-events-none absolute top-1/2 -translate-y-1/2 z-30 px-1.5 py-0.5 rounded bg-black/85 border border-amber-400/60 text-amber-200 font-mono-num text-[10px] font-semibold shadow-lg whitespace-nowrap"
+                      >
+                        {activeMosaicDrag.label}
+                      </div>
+                    );
+                  })()}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
 
         {/* Continuous Full-Height Playhead & Hover/Skimmer Overlay spanning Ruler + Video + All Audio/Mix Tracks */}

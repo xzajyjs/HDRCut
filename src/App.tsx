@@ -163,7 +163,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '2.0.3';
+const APP_VERSION = '2.0.4';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -2561,6 +2561,29 @@ export function App() {
     [recordHistory, updateActiveTab]
   );
 
+  const handleUpdateMosaicTrackTimeline = useCallback(
+    (
+      id: string,
+      patch: Partial<Pick<MosaicTrack, 'startTime' | 'endTime'>>,
+      isLiveDrag = false
+    ) => {
+      const hasKeys = Object.keys(patch).length > 0;
+      if (!isLiveDrag && hasKeys) {
+        recordHistory(`mosaic-tl-${id}`);
+      } else if (!isLiveDrag && !hasKeys) {
+        // Pointer-down snapshot taken once before live trim drag begins
+        recordHistory();
+        return;
+      }
+
+      updateActiveTab((prev) => ({
+        ...prev,
+        mosaicTracks: (prev.mosaicTracks || []).map((m) => (m.id === id ? { ...m, ...patch } : m)),
+      }));
+    },
+    [recordHistory, updateActiveTab]
+  );
+
   const handleDeleteMosaicTrack = useCallback(
     (id: string) => {
       recordHistory();
@@ -4922,6 +4945,7 @@ export function App() {
             if (mt) handleSeek(mt.startTime, true);
           }
         }}
+        onUpdateMosaicTrackTimeline={handleUpdateMosaicTrackTimeline}
       />
 
       {/* Top-Left Floating Rounded Toast Notifications (strictly inside top 88px chrome above native video) */}
