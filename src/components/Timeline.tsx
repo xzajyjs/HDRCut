@@ -322,6 +322,17 @@ export const Timeline: React.FC<TimelineProps> = ({
   const maxViewStart = Math.max(0, duration - viewDuration);
   const clampedViewStart = Math.min(Math.max(0, viewStart), maxViewStart);
 
+  // Refs so auto-follow ONLY fires when currentTime itself moves — NEVER fighting trackpad horizontal panning!
+  const viewportRef = useRef({
+    zoom,
+    duration,
+    clampedViewStart,
+    viewDuration,
+    maxViewStart,
+  });
+  viewportRef.current = { zoom, duration, clampedViewStart, viewDuration, maxViewStart };
+  const prevCurrentTimeRef = useRef(currentTime);
+
   // Reset zoom ONLY when a new primary video file loads (NOT during edge trims or clip deletes!)
   useEffect(() => {
     setZoom(1);
@@ -341,21 +352,41 @@ export const Timeline: React.FC<TimelineProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  // Auto-follow playhead while zoomed in
+  // Smart NLE playhead auto-follow while zoomed in:
+  // - Never triggers on manual trackpad horizontal scrolling (clampedViewStart is NOT a dependency!)
+  // - Follows when playhead was visible and advances past the viewport edge during playback
+  // - Follows on explicit large seeks/jumps (e.g. Shift+Arrow / Jump-to-Start), while respecting manual off-screen pan
   useEffect(() => {
+    const prevT = prevCurrentTimeRef.current;
+    prevCurrentTimeRef.current = currentTime;
+    const delta = Math.abs(currentTime - prevT);
+    if (delta < 1e-4) return;
+
+    const vp = viewportRef.current;
     if (
-      zoom <= 1 ||
-      duration <= 0 ||
+      vp.zoom <= 1 ||
+      vp.duration <= 0 ||
       videoDragRef.current ||
       audioDragRef.current ||
-      mosaicDragRef.current
-    )
+      mosaicDragRef.current ||
+      videoClipTrimRef.current
+    ) {
       return;
-    if (currentTime > clampedViewStart + viewDuration * 0.96 || currentTime < clampedViewStart) {
-      const next = Math.min(maxViewStart, Math.max(0, currentTime - viewDuration * 0.2));
+    }
+
+    const visStart = vp.clampedViewStart;
+    const visEnd = visStart + vp.viewDuration;
+    const wasVisible = prevT >= visStart - 0.05 && prevT <= visEnd + 0.05;
+    const isExplicitJump = delta > 0.35;
+
+    if (wasVisible && (currentTime > visStart + vp.viewDuration * 0.96 || currentTime < visStart)) {
+      const next = Math.min(vp.maxViewStart, Math.max(0, currentTime - vp.viewDuration * 0.15));
+      setViewStart(next);
+    } else if (isExplicitJump && (currentTime < visStart || currentTime > visEnd)) {
+      const next = Math.min(vp.maxViewStart, Math.max(0, currentTime - vp.viewDuration * 0.25));
       setViewStart(next);
     }
-  }, [currentTime, zoom, duration, clampedViewStart, viewDuration, maxViewStart]);
+  }, [currentTime]);
 
   const usableWidth = Math.max(1, trackWidth - PAD_X * 2);
 
@@ -1067,9 +1098,14 @@ export const Timeline: React.FC<TimelineProps> = ({
       );
       setZoom(nextZoom);
       setViewStart(nextStart);
-    } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && zoom > 1) {
-      const shift = (e.deltaX / trackWidth) * viewDuration;
-      setViewStart(Math.min(maxViewStart, Math.max(0, clampedViewStart + shift)));
+    } else if ((Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) && zoom > 1) {
+      e.preventDefault();
+      const rawDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      const shift = (rawDelta / Math.max(1, trackWidth)) * viewDuration;
+      setViewStart((prev) => {
+        const cur = Math.min(Math.max(0, prev), maxViewStart);
+        return Math.min(maxViewStart, Math.max(0, cur + shift));
+      });
     }
   };
 

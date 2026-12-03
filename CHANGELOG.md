@@ -7,6 +7,25 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.5.2] - 2026-12-03
+
+### English
+- **Fixed: Timeline Trackpad Horizontal Scrolling Bounced Back When Playhead Left Viewport**:
+  - Removed `clampedViewStart` from the playhead auto-follow effect dependencies in `Timeline.tsx` so panning horizontally with the trackpad (or `Shift + wheel`) freely scrolls anywhere across the zoomed timeline without snapping back to the playhead.
+  - Added `e.preventDefault()` on horizontal timeline wheel panning to eliminate macOS WebView rubber-banding/back-swipe interference; auto-follow still smoothly page-scrolls during playback when the playhead crosses out of view or on explicit seeks.
+
+- **Fixed: Click-to-Track (SAM 2.1), Text Semantic Search, and Single-Frame Adjust Failed on Appended Video Clips (`截取当前视频帧失败`)**:
+  - Mapped anchor timeline time to the active `TimelineVideoClip`'s real `file_path`, local `sourceTime`, and clip resolution across `ai_capture_frame`, `ai_sam2_segment_frame`, `ai_text_search_objects`, and `ai_track_object`, then projected tracked keyframes cleanly back into unified timeline coordinates clamped to the clip span.
+
+### 中文
+- **修复：放大时间轴后通过触摸板左右滚动时，播放头触碰边缘导致视口强行回弹**：
+  - 将 `clampedViewStart` 从 `Timeline.tsx` 的播放头自动跟随依赖中移除，改由 `viewportRef` 与 `prevCurrentTimeRef` 精准判断：仅在播放头真实推进越过可见区边缘或发生主动跳帧时才自动翻页跟随，触摸板横向滚动（及 `Shift + 滚轮`）可自由浏览任意区间绝不回弹。
+  - 同步为时间轴横向滚轮事件增加 `e.preventDefault()`，防止触发 macOS WebView 边缘回弹/返回手势。
+- **修复：追加多段视频后，在非第一段视频上点击「一点即追」报「截取当前视频帧失败」**：
+  - 将「一点即追（SAM 2.1）」「首帧文字语义查找」「动态追踪」与「微调当前帧」全部通过 `timelineToSource` 映射至当前播放头所在视频段的真实文件路径、局部时间戳与分辨率，并将追踪结果的关键帧自动映射回全局统一时间轴坐标，支持在任意追加/裁剪片段上流畅打码。
+
+---
+
 ## [2.5.1] - 2026-12-03
 
 ### English

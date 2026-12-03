@@ -47,6 +47,7 @@ import {
   deleteAudioSegment,
   deleteVideoClipRipple,
   splitAllTracksAt,
+  timelineToSource,
 } from './utils/timelineClips';
 
 interface PlayTimelineSegment {
@@ -226,7 +227,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '2.5.1';
+const APP_VERSION = '2.5.2';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;
@@ -2407,6 +2408,45 @@ export function App() {
     [aiModelStatus]
   );
 
+  const resolveAiTargetAtTimeline = useCallback(
+    (tlSec: number) => {
+      const mapping = timelineToSource(tlSec, videoClips);
+      if (mapping) {
+        const safeSrcTime = Math.max(
+          mapping.clip.source_start,
+          Math.min(
+            Math.max(mapping.clip.source_start, mapping.clip.source_end - 0.04),
+            mapping.sourceTime
+          )
+        );
+        return {
+          inputPath: mapping.clip.file_path,
+          sourceTime: safeSrcTime,
+          sourceStart: mapping.clip.source_start,
+          sourceEnd: mapping.clip.source_end,
+          tlStart: mapping.tlStart,
+          tlEnd: mapping.tlEnd,
+          tlShift: mapping.tlStart - mapping.clip.source_start,
+          videoW: mapping.clip.width || media?.video?.width || 1920,
+          videoH: mapping.clip.height || media?.video?.height || 1080,
+        };
+      }
+      const fallbackDur = media?.duration || duration;
+      return {
+        inputPath: media?.file_path || '',
+        sourceTime: Math.max(0, Math.min(Math.max(0, fallbackDur - 0.04), tlSec)),
+        sourceStart: 0,
+        sourceEnd: fallbackDur,
+        tlStart: 0,
+        tlEnd: duration,
+        tlShift: 0,
+        videoW: media?.video?.width || 1920,
+        videoH: media?.video?.height || 1080,
+      };
+    },
+    [videoClips, media, duration]
+  );
+
   const handleStartSam2Click = useCallback(async () => {
     if (!media || !media.video) return;
     handleSkimEnd(false);
@@ -2419,12 +2459,13 @@ export function App() {
     }
 
     const anchorTime = playerState.time_pos || 0;
+    const target = resolveAiTargetAtTimeline(anchorTime);
     try {
       const frame = await invoke<CapturedFrame>('ai_capture_frame', {
-        inputPath: media.file_path,
-        timeSec: anchorTime,
-        fallbackW: media.video.width,
-        fallbackH: media.video.height,
+        inputPath: target.inputPath,
+        timeSec: target.sourceTime,
+        fallbackW: target.videoW,
+        fallbackH: target.videoH,
       });
       setMosaicOverlay({
         mode: 'click',
@@ -2444,7 +2485,7 @@ export function App() {
         message: String(err),
       });
     }
-  }, [media, playerState.time_pos, handleSkimEnd, aiModelStatus]);
+  }, [media, playerState.time_pos, handleSkimEnd, aiModelStatus, resolveAiTargetAtTimeline]);
 
   const handleSam2SegmentOnOverlay = useCallback(
     async (
@@ -2452,10 +2493,11 @@ export function App() {
       boxOpt: NormalizedBox | null
     ): Promise<SegmentPreviewResult | null> => {
       if (!media || !mosaicOverlay) return null;
+      const target = resolveAiTargetAtTimeline(mosaicOverlay.anchorTime);
       try {
         return await invoke<SegmentPreviewResult>('ai_sam2_segment_frame', {
-          inputPath: media.file_path,
-          timeSec: mosaicOverlay.anchorTime,
+          inputPath: target.inputPath,
+          timeSec: target.sourceTime,
           points,
           boxOpt,
         });
@@ -2471,21 +2513,22 @@ export function App() {
         return null;
       }
     },
-    [media, mosaicOverlay]
+    [media, mosaicOverlay, resolveAiTargetAtTimeline]
   );
 
   const handleRunTextSearchInOverlay = useCallback(
     async (query: string) => {
       if (!media || !media.video || !mosaicOverlay || !query.trim()) return;
+      const target = resolveAiTargetAtTimeline(mosaicOverlay.anchorTime);
       setMosaicOverlay((prev) =>
         prev ? { ...prev, isDetecting: true, detectedObjects: [], initialTextQuery: query } : null
       );
       try {
         const objs = await invoke<DetectedObject[]>('ai_text_search_objects', {
-          inputPath: media.file_path,
-          timeSec: mosaicOverlay.anchorTime,
-          videoW: media.video.width,
-          videoH: media.video.height,
+          inputPath: target.inputPath,
+          timeSec: target.sourceTime,
+          videoW: target.videoW,
+          videoH: target.videoH,
           queryText: query,
           confThreshold: 0.16,
         });
@@ -2504,7 +2547,7 @@ export function App() {
         });
       }
     },
-    [media, mosaicOverlay]
+    [media, mosaicOverlay, resolveAiTargetAtTimeline]
   );
 
   const handleStartTextSearch = useCallback(
@@ -2520,12 +2563,13 @@ export function App() {
       }
 
       const anchorTime = playerState.time_pos || 0;
+      const target = resolveAiTargetAtTimeline(anchorTime);
       try {
         const frame = await invoke<CapturedFrame>('ai_capture_frame', {
-          inputPath: media.file_path,
-          timeSec: anchorTime,
-          fallbackW: media.video.width,
-          fallbackH: media.video.height,
+          inputPath: target.inputPath,
+          timeSec: target.sourceTime,
+          fallbackW: target.videoW,
+          fallbackH: target.videoH,
         });
         const cleanQuery = query.trim();
         setMosaicOverlay({
@@ -2539,10 +2583,10 @@ export function App() {
         });
         if (cleanQuery) {
           const objs = await invoke<DetectedObject[]>('ai_text_search_objects', {
-            inputPath: media.file_path,
-            timeSec: anchorTime,
-            videoW: media.video.width,
-            videoH: media.video.height,
+            inputPath: target.inputPath,
+            timeSec: target.sourceTime,
+            videoW: target.videoW,
+            videoH: target.videoH,
             queryText: cleanQuery,
             confThreshold: 0.16,
           });
@@ -2562,7 +2606,7 @@ export function App() {
         });
       }
     },
-    [media, playerState.time_pos, handleSkimEnd, aiModelStatus]
+    [media, playerState.time_pos, handleSkimEnd, aiModelStatus, resolveAiTargetAtTimeline]
   );
 
   const handleStartMosaicTrack = useCallback(
@@ -2572,13 +2616,14 @@ export function App() {
       if (!st) return;
 
       const useSam2 = Boolean(st.sam2Ready);
+      const target = resolveAiTargetAtTimeline(mosaicOverlay.anchorTime);
       setIsTrackingMosaic(true);
       setTrackProgress(null);
       try {
         const res = await invoke<TrackResult>('ai_track_object', {
           request: {
-            inputPath: media.file_path,
-            anchorTime: mosaicOverlay.anchorTime,
+            inputPath: target.inputPath,
+            anchorTime: target.sourceTime,
             initialBox: box,
             direction: trackDirection,
             modelId: activeAiModelId,
@@ -2587,19 +2632,48 @@ export function App() {
             maxDurationSec: 120,
             stopOnSceneCut,
             scoreThreshold: 0.28,
-            totalDuration: duration,
+            totalDuration: target.sourceEnd,
             promptPoints: promptPoints && promptPoints.length > 0 ? promptPoints : null,
             useSam2,
           },
-          videoW: media.video.width,
-          videoH: media.video.height,
+          videoW: target.videoW,
+          videoH: target.videoH,
         });
+
+        // Map source-clip timestamps back into unified timeline coordinates & clamp to clip span
+        const mappedKfs = res.keyframes
+          .filter((k) => k.time >= target.sourceStart - 0.05 && k.time <= target.sourceEnd + 0.05)
+          .map((k) => ({
+            ...k,
+            time: Math.max(
+              target.tlStart,
+              Math.min(target.tlEnd, Math.round((k.time + target.tlShift) * 1000) / 1000)
+            ),
+          }));
+        const finalKfs =
+          mappedKfs.length > 0
+            ? mappedKfs
+            : res.keyframes.map((k) => ({
+                ...k,
+                time: Math.max(
+                  target.tlStart,
+                  Math.min(target.tlEnd, Math.round((k.time + target.tlShift) * 1000) / 1000)
+                ),
+              }));
+        const mappedStart = Math.max(
+          target.tlStart,
+          Math.min(target.tlEnd, Math.round((res.startTime + target.tlShift) * 1000) / 1000)
+        );
+        const mappedEnd = Math.max(
+          mappedStart + 0.05,
+          Math.min(target.tlEnd, Math.round((res.endTime + target.tlShift) * 1000) / 1000)
+        );
 
         const existingCount = (activeTab.mosaicTracks || []).length + 1;
         const baseLabel = pickedObj
           ? `${locale === 'zh' ? pickedObj.labelZh : pickedObj.label} #${existingCount}`
           : t('mosaic.customRegion', { n: existingCount });
-        const hasMask = res.keyframes.some((k) => Boolean(k.maskBits));
+        const hasMask = finalKfs.some((k) => Boolean(k.maskBits));
 
         const newTrack: MosaicTrack = {
           id: `mosaic_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2612,9 +2686,9 @@ export function App() {
           feather: 15,
           padding: hasMask ? 0 : 8,
           solidColor: '#000000',
-          startTime: res.startTime,
-          endTime: res.endTime,
-          keyframes: res.keyframes,
+          startTime: mappedStart,
+          endTime: mappedEnd,
+          keyframes: finalKfs,
         };
 
         recordHistory();
@@ -2644,9 +2718,9 @@ export function App() {
       media,
       mosaicOverlay,
       ensureModelsForAction,
+      resolveAiTargetAtTimeline,
       trackDirection,
       stopOnSceneCut,
-      duration,
       activeTab.mosaicTracks,
       locale,
       t,
@@ -2685,12 +2759,13 @@ export function App() {
         };
       }
 
+      const target = resolveAiTargetAtTimeline(curT);
       try {
         const frame = await invoke<CapturedFrame>('ai_capture_frame', {
-          inputPath: media.file_path,
-          timeSec: curT,
-          fallbackW: media.video.width,
-          fallbackH: media.video.height,
+          inputPath: target.inputPath,
+          timeSec: target.sourceTime,
+          fallbackW: target.videoW,
+          fallbackH: target.videoH,
         });
         setSelectedMosaicId(trackId);
         setMosaicOverlay({
@@ -2706,7 +2781,7 @@ export function App() {
         // ignore capture error
       }
     },
-    [media, activeTab.mosaicTracks, playerState.time_pos, handleSkimEnd]
+    [media, activeTab.mosaicTracks, playerState.time_pos, handleSkimEnd, resolveAiTargetAtTimeline]
   );
 
   const handleSaveMosaicAnchorOnly = useCallback(
@@ -2754,13 +2829,14 @@ export function App() {
       const useSam2 = Boolean(st.sam2Ready);
       const tid = mosaicOverlay.adjustTrackId;
       const anchorT = mosaicOverlay.anchorTime;
+      const target = resolveAiTargetAtTimeline(anchorT);
       setIsTrackingMosaic(true);
       setTrackProgress(null);
       try {
         const res = await invoke<TrackResult>('ai_track_object', {
           request: {
-            inputPath: media.file_path,
-            anchorTime: anchorT,
+            inputPath: target.inputPath,
+            anchorTime: target.sourceTime,
             initialBox: box,
             direction: 'forward',
             modelId: activeAiModelId,
@@ -2769,13 +2845,31 @@ export function App() {
             maxDurationSec: 120,
             stopOnSceneCut,
             scoreThreshold: 0.28,
-            totalDuration: duration,
+            totalDuration: target.sourceEnd,
             promptPoints: null,
             useSam2,
           },
-          videoW: media.video.width,
-          videoH: media.video.height,
+          videoW: target.videoW,
+          videoH: target.videoH,
         });
+
+        const mappedKfs = res.keyframes
+          .filter((k) => k.time >= target.sourceStart - 0.05 && k.time <= target.sourceEnd + 0.05)
+          .map((k) => ({
+            ...k,
+            time: Math.max(
+              target.tlStart,
+              Math.min(target.tlEnd, Math.round((k.time + target.tlShift) * 1000) / 1000)
+            ),
+          }));
+        const mappedStart = Math.max(
+          target.tlStart,
+          Math.min(target.tlEnd, Math.round((res.startTime + target.tlShift) * 1000) / 1000)
+        );
+        const mappedEnd = Math.max(
+          mappedStart + 0.05,
+          Math.min(target.tlEnd, Math.round((res.endTime + target.tlShift) * 1000) / 1000)
+        );
 
         recordHistory();
         updateActiveTab((prev) => ({
@@ -2783,11 +2877,11 @@ export function App() {
           mosaicTracks: (prev.mosaicTracks || []).map((m) => {
             if (m.id !== tid) return m;
             const before = m.keyframes.filter((k) => k.time < anchorT - 0.02);
-            const merged = [...before, ...res.keyframes].sort((a, b) => a.time - b.time);
+            const merged = [...before, ...mappedKfs].sort((a, b) => a.time - b.time);
             return {
               ...m,
-              startTime: merged.length > 0 ? Math.min(m.startTime, merged[0].time) : res.startTime,
-              endTime: res.endTime,
+              startTime: merged.length > 0 ? Math.min(m.startTime, merged[0].time) : mappedStart,
+              endTime: mappedEnd,
               keyframes: merged,
             };
           }),
@@ -2803,9 +2897,9 @@ export function App() {
       media,
       mosaicOverlay,
       ensureModelsForAction,
+      resolveAiTargetAtTimeline,
       activeAiModelId,
       stopOnSceneCut,
-      duration,
       recordHistory,
       updateActiveTab,
     ]
