@@ -315,7 +315,7 @@ function subtitleExtForCodec(codec: string): string {
   return 'srt';
 }
 
-const APP_VERSION = '2.5.5';
+const APP_VERSION = '2.5.6';
 const AUTO_UPDATE_STORAGE_KEY = 'hdrcut.autoUpdate';
 const LAYOUT_STORAGE_KEY = 'hdrcut.layoutPrefs.v1';
 const DEFAULT_INSPECTOR_WIDTH = 385;

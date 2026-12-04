@@ -486,33 +486,18 @@ pub fn apply_mosaics_yuv420p8(
     }
 }
 
-/// Apply all enabled dynamic mosaic tracks active at `source_time` to a 10-bit HDR `yuv420p10le` frame buffer.
-pub fn apply_mosaics_yuv420p10le(
-    frame_bytes: &mut [u8],
+fn apply_mosaics_yuv420p10_slice(
+    samples: &mut [u16],
     w: usize,
     h: usize,
     tracks: &[MosaicTrack],
     source_time: f64,
     is_bt2020: bool,
 ) {
-    if !has_track_active_at(tracks, source_time) {
-        return;
-    }
     let y_samples = w * h;
     let cw = w / 2;
     let ch = h / 2;
     let c_samples = cw * ch;
-    let total_bytes = (y_samples + 2 * c_samples) * 2;
-    if frame_bytes.len() < total_bytes {
-        return;
-    }
-
-    // Reinterpret little-endian u16 samples safely via aligned scratch copy on non-LE or direct slice
-    let mut samples: Vec<u16> = frame_bytes[..total_bytes]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-
     let (y_plane, uv) = samples.split_at_mut(y_samples);
     let (u_plane, v_plane) = uv.split_at_mut(c_samples);
     let min_dim = w.min(h) as f64;
@@ -579,7 +564,45 @@ pub fn apply_mosaics_yuv420p10le(
             |v| v.round().clamp(0.0, 1023.0) as u16,
         );
     }
+}
 
+/// Apply all enabled dynamic mosaic tracks active at `source_time` to a 10-bit HDR `yuv420p10le` frame buffer.
+/// On little-endian CPUs (all Apple Silicon & x86_64 Macs/PCs), operates 100% zero-copy in-place on `frame_bytes`
+/// without allocating a 25MB scratch `Vec<u16>` per 4K frame!
+pub fn apply_mosaics_yuv420p10le(
+    frame_bytes: &mut [u8],
+    w: usize,
+    h: usize,
+    tracks: &[MosaicTrack],
+    source_time: f64,
+    is_bt2020: bool,
+) {
+    if !has_track_active_at(tracks, source_time) {
+        return;
+    }
+    let y_samples = w * h;
+    let cw = w / 2;
+    let ch = h / 2;
+    let c_samples = cw * ch;
+    let total_bytes = (y_samples + 2 * c_samples) * 2;
+    if frame_bytes.len() < total_bytes {
+        return;
+    }
+
+    #[cfg(target_endian = "little")]
+    {
+        let (head, mid, tail) = unsafe { frame_bytes[..total_bytes].align_to_mut::<u16>() };
+        if head.is_empty() && tail.is_empty() && mid.len() == y_samples + 2 * c_samples {
+            apply_mosaics_yuv420p10_slice(mid, w, h, tracks, source_time, is_bt2020);
+            return;
+        }
+    }
+
+    let mut samples: Vec<u16> = frame_bytes[..total_bytes]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    apply_mosaics_yuv420p10_slice(&mut samples, w, h, tracks, source_time, is_bt2020);
     for (dst, &val) in frame_bytes[..total_bytes]
         .chunks_exact_mut(2)
         .zip(samples.iter())
@@ -822,8 +845,6 @@ async fn encode_mosaic_clip_with_encoder(
         "cfr".into(),
         "-r".into(),
         format!("{fps:.6}"),
-        "-vf".into(),
-        format!("scale={w}:{h},format={pipe_pix_fmt}"),
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
@@ -861,21 +882,26 @@ async fn encode_mosaic_clip_with_encoder(
         "pipe:0".into(),
     ];
 
-    // Seek Input 1 directly before -i with -seek2any 1 so audio/subtitles align cleanly without keyframe snapback.
-    enc_args.extend(["-seek2any".into(), "1".into()]);
-    if start > 0.001 {
-        enc_args.extend(["-ss".into(), format!("{start:.6}")]);
-    }
-    enc_args.extend([
-        "-t".into(),
-        format!("{clip_dur:.6}"),
-        "-i".into(),
-        req.input_path.clone(),
-    ]);
+    let is_video_only_ts = temp_fmt == "mpegts";
+    if is_video_only_ts {
+        enc_args.extend(["-map".into(), "0:v:0".into(), "-an".into(), "-sn".into(), "-dn".into()]);
+    } else {
+        // Seek Input 1 directly before -i with -seek2any 1 so audio/subtitles align cleanly without keyframe snapback.
+        enc_args.extend(["-seek2any".into(), "1".into()]);
+        if start > 0.001 {
+            enc_args.extend(["-ss".into(), format!("{start:.6}")]);
+        }
+        enc_args.extend([
+            "-t".into(),
+            format!("{clip_dur:.6}"),
+            "-i".into(),
+            req.input_path.clone(),
+        ]);
 
-    enc_args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a?".into()]);
-    if req.keep_subtitles && !req.subtitle_codecs.is_empty() {
-        enc_args.extend(["-map".into(), "1:s?".into()]);
+        enc_args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a?".into()]);
+        if req.keep_subtitles && !req.subtitle_codecs.is_empty() {
+            enc_args.extend(["-map".into(), "1:s?".into()]);
+        }
     }
 
     enc_args.extend(["-c:v".into(), encoder.into()]);
@@ -1000,7 +1026,7 @@ async fn encode_mosaic_clip_with_encoder(
                 "-frames_after".into(),
                 "1".into(),
             ]);
-            if temp_fmt != "matroska" {
+            if temp_fmt != "matroska" && temp_fmt != "mpegts" {
                 enc_args.extend(["-tag:v".into(), "hvc1".into()]);
             }
             if let Some(bsf) = build_vt_vui_metadata_bsf(encoder, meta) {
@@ -1030,19 +1056,21 @@ async fn encode_mosaic_clip_with_encoder(
         _ => {}
     }
 
-    if temp_fmt != "matroska" && meta.time_base_den > 0 {
+    if temp_fmt != "matroska" && temp_fmt != "mpegts" && meta.time_base_den > 0 {
         enc_args.extend([
             "-video_track_timescale".into(),
             meta.time_base_den.to_string(),
         ]);
     }
 
-    enc_args.extend(["-c:a".into(), "copy".into()]);
-    if req.keep_subtitles && !req.subtitle_codecs.is_empty() {
-        enc_args.extend(["-c:s".into(), "copy".into()]);
+    if !is_video_only_ts {
+        enc_args.extend(["-c:a".into(), "copy".into()]);
+        if req.keep_subtitles && !req.subtitle_codecs.is_empty() {
+            enc_args.extend(["-c:s".into(), "copy".into()]);
+        }
+        enc_args.push("-shortest".into());
     }
     enc_args.extend([
-        "-shortest".into(),
         "-avoid_negative_ts".into(),
         "make_zero".into(),
         "-f".into(),
@@ -1097,7 +1125,26 @@ async fn encode_mosaic_clip_with_encoder(
     let clip_started = Instant::now();
     let mut last_emit = Instant::now() - Duration::from_secs(1);
 
-    let mut buf = vec![0u8; frame_bytes];
+    // Concurrent pipelined writer with 3 recycled frame buffers so FFmpeg decode, Rust mosaic,
+    // and Apple Silicon VideoToolbox encode run in parallel instead of lockstep!
+    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(3);
+    let (recycle_tx, mut recycle_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    for _ in 0..4 {
+        let _ = recycle_tx.try_send(vec![0u8; frame_bytes]);
+    }
+    let writer_handle = tokio::spawn(async move {
+        let mut err_out: Option<String> = None;
+        while let Some(buf) = write_rx.recv().await {
+            if let Err(e) = enc_in.write_all(&buf).await {
+                err_out = Some(format!("写入打码编码帧失败: {e}"));
+                break;
+            }
+            let _ = recycle_tx.send(buf).await;
+        }
+        drop(enc_in);
+        err_out
+    });
+
     let mut frame_idx = 0usize;
     let mut pipe_err: Option<String> = None;
 
@@ -1108,6 +1155,11 @@ async fn encode_mosaic_clip_with_encoder(
             *active_pid.lock() = None;
             return Err("导出已取消".to_string());
         }
+
+        let mut buf = match recycle_rx.recv().await {
+            Some(b) => b,
+            None => break,
+        };
 
         let mut read_total = 0usize;
         while read_total < frame_bytes {
@@ -1133,8 +1185,7 @@ async fn encode_mosaic_clip_with_encoder(
             }
         }
 
-        if let Err(e) = enc_in.write_all(&buf).await {
-            pipe_err = Some(format!("写入打码编码帧失败: {e}"));
+        if write_tx.send(buf).await.is_err() {
             break;
         }
         frame_idx += 1;
@@ -1153,7 +1204,12 @@ async fn encode_mosaic_clip_with_encoder(
         }
     }
 
-    drop(enc_in);
+    drop(write_tx);
+    if let Ok(Some(w_err)) = writer_handle.await {
+        if pipe_err.is_none() {
+            pipe_err = Some(w_err);
+        }
+    }
     let dec_status = dec_child
         .wait()
         .await
@@ -1345,6 +1401,9 @@ async fn encode_multiclip_mosaic_segment_with_encoder(
     let start = clip.source_start.max(0.0);
 
     // 1) Decoder: extracts upright display-oriented frames of THIS clip at target_fps
+    // Uses fast+fine seeking when starting mid-clip so GOP-split segments stay frame-accurate!
+    let fast_seek = (start - 0.5).max(0.0);
+    let fine_seek = (start - fast_seek).max(0.0);
     let mut dec_args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1353,14 +1412,16 @@ async fn encode_multiclip_mosaic_segment_with_encoder(
     if use_hw_decode {
         crate::ai_tracker::push_hwaccel_decode_args(&mut dec_args);
     }
-    if start > 0.005 {
-        dec_args.extend(["-ss".into(), format!("{start:.6}")]);
+    if fast_seek > 0.005 {
+        dec_args.extend(["-ss".into(), format!("{fast_seek:.6}")]);
+    }
+    dec_args.extend(["-i".into(), clip.file_path.clone()]);
+    if fine_seek > 0.001 {
+        dec_args.extend(["-ss".into(), format!("{fine_seek:.6}")]);
     }
     dec_args.extend([
         "-t".into(),
         format!("{clip_dur:.6}"),
-        "-i".into(),
-        clip.file_path.clone(),
         "-an".into(),
         "-sn".into(),
         "-dn".into(),
@@ -1368,8 +1429,6 @@ async fn encode_multiclip_mosaic_segment_with_encoder(
         "cfr".into(),
         "-r".into(),
         format!("{target_fps:.6}"),
-        "-vf".into(),
-        format!("scale={dec_w}:{dec_h},format={pipe_pix_fmt}"),
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
@@ -1602,7 +1661,25 @@ async fn encode_multiclip_mosaic_segment_with_encoder(
     let clip_started = Instant::now();
     let mut last_emit = Instant::now() - Duration::from_secs(1);
 
-    let mut buf = vec![0u8; frame_bytes];
+    // Concurrent pipelined writer with 3 recycled frame buffers for max Apple Silicon VideoToolbox throughput!
+    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(3);
+    let (recycle_tx, mut recycle_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    for _ in 0..4 {
+        let _ = recycle_tx.try_send(vec![0u8; frame_bytes]);
+    }
+    let writer_handle = tokio::spawn(async move {
+        let mut err_out: Option<String> = None;
+        while let Some(buf) = write_rx.recv().await {
+            if let Err(e) = enc_in.write_all(&buf).await {
+                err_out = Some(format!("写入多段打码编码帧失败: {e}"));
+                break;
+            }
+            let _ = recycle_tx.send(buf).await;
+        }
+        drop(enc_in);
+        err_out
+    });
+
     let mut frame_idx = 0usize;
     let mut pipe_err: Option<String> = None;
 
@@ -1613,6 +1690,11 @@ async fn encode_multiclip_mosaic_segment_with_encoder(
             *active_pid.lock() = None;
             return Err("导出已取消".to_string());
         }
+
+        let mut buf = match recycle_rx.recv().await {
+            Some(b) => b,
+            None => break,
+        };
 
         let mut read_total = 0usize;
         while read_total < frame_bytes {
@@ -1638,8 +1720,7 @@ async fn encode_multiclip_mosaic_segment_with_encoder(
             }
         }
 
-        if let Err(e) = enc_in.write_all(&buf).await {
-            pipe_err = Some(format!("写入多段打码编码帧失败: {e}"));
+        if write_tx.send(buf).await.is_err() {
             break;
         }
         frame_idx += 1;
@@ -1658,7 +1739,12 @@ async fn encode_multiclip_mosaic_segment_with_encoder(
         }
     }
 
-    drop(enc_in);
+    drop(write_tx);
+    if let Ok(Some(w_err)) = writer_handle.await {
+        if pipe_err.is_none() {
+            pipe_err = Some(w_err);
+        }
+    }
     let dec_status = dec_child
         .wait()
         .await

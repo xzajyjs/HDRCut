@@ -386,8 +386,12 @@ impl ExportManager {
         ];
 
         let mut progress_base_pct = 0.0_f64;
-        // Reusable input flags for duplicating input 0 with `-itsoffset` when an internal subtitle has a delay offset
+        // Reusable input flags for duplicating audio/subtitle source with `-itsoffset`
         let mut primary_input_args: Vec<String> = Vec::new();
+        // When true, Input 0 is a video-only Annex-B MPEG-TS concat where unmosaicked GOPs stay 100% `-c:v copy`
+        // and Input 1 carries the untouched original audio tracks & all subtitles!
+        let mut use_annexb_ts_splice = false;
+        let mut media_source_input_idx: usize = 0;
 
         if req.is_full_file && !has_mosaics {
             primary_input_args.push("-i".into());
@@ -453,6 +457,12 @@ impl ExportManager {
                 req.total_source_duration,
                 video_meta.fps,
             );
+            let codec_low = video_meta.codec_name.to_ascii_lowercase();
+            let is_annexb_codec = codec_low.contains("hevc")
+                || codec_low.contains("265")
+                || codec_low.contains("h264")
+                || codec_low.contains("avc");
+
             let pieces = if has_mosaics {
                 let split = split_smart_plan_for_mosaics(
                     base_pieces,
@@ -461,7 +471,25 @@ impl ExportManager {
                     req.total_source_duration,
                     video_meta.fps,
                 );
-                homogenize_plan_for_mosaics(split, &keyframes)
+                let has_copy_span = split
+                    .iter()
+                    .any(|p| matches!(p, SmartPiece::CopySource { .. }));
+                let reencode_dur: f64 = split
+                    .iter()
+                    .map(|p| match p {
+                        SmartPiece::ReencodeClip { duration, .. } => *duration,
+                        SmartPiece::CopySource { .. } => 0.0,
+                    })
+                    .sum();
+                if is_annexb_codec && has_copy_span && reencode_dur < expected_duration * 0.72 {
+                    // TRUE GOP-LEVEL ZERO-REENCODE MOSAIC SPLICE!
+                    // Unmosaicked sections (often 95%+ of a long 4K video!) stay 100% `-c:v copy` via Annex-B `.ts`,
+                    // while ONLY the short mosaicked GOP windows are hardware-encoded!
+                    use_annexb_ts_splice = true;
+                    split
+                } else {
+                    homogenize_plan_for_mosaics(split, &keyframes)
+                }
             } else {
                 base_pieces
             };
@@ -473,7 +501,9 @@ impl ExportManager {
 
             let is_mkv_source = video_meta.format_name.contains("matroska")
                 || video_meta.format_name.contains("webm");
-            let (temp_ext, temp_fmt) = if is_mkv_source {
+            let (temp_ext, temp_fmt) = if use_annexb_ts_splice {
+                ("ts", "mpegts")
+            } else if is_mkv_source {
                 ("mkv", "matroska")
             } else {
                 ("mov", "mov")
@@ -482,6 +512,7 @@ impl ExportManager {
             let mut concat_content = String::from("ffconcat version 1.0\n");
             let escaped_src = escape_ffconcat_path(&req.input_path);
             let mut reencode_done = 0usize;
+            let mut copy_slice_idx = 0usize;
 
             for piece in pieces {
                 if *self.cancelled.lock() {
@@ -490,12 +521,55 @@ impl ExportManager {
 
                 match piece {
                     SmartPiece::CopySource { start, end } => {
-                        concat_content.push_str(&format!("file '{escaped_src}'\n"));
-                        if start > 0.002 {
-                            concat_content.push_str(&format!("inpoint {start:.6}\n"));
-                        }
-                        if end < req.total_source_duration - 0.08 {
-                            concat_content.push_str(&format!("outpoint {end:.6}\n"));
+                        if use_annexb_ts_splice {
+                            copy_slice_idx += 1;
+                            let _ = app.emit(
+                                "export-progress",
+                                ExportProgressEvent {
+                                    status: "running".into(),
+                                    percent: 4.0,
+                                    out_time_sec: 0.0,
+                                    expected_duration_sec: expected_duration,
+                                    speed: "无损直拷".into(),
+                                    written_bytes: 0,
+                                    message: format!(
+                                        "无损直拷未打码区间 #{copy_slice_idx}（视频 100% 零重编码）..."
+                                    ),
+                                    output_path: req.output_path.clone(),
+                                    eta_sec: None,
+                                    write_bytes_per_sec: None,
+                                    elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
+                                },
+                            );
+                            let ts_path = std::env::temp_dir().join(format!(
+                                "hdrcut_copyts_{}_{}.ts",
+                                copy_slice_idx,
+                                uuid::Uuid::new_v4()
+                            ));
+                            temp_files.push(ts_path.clone());
+                            self.prepare_lossless_copy_ts_slice(
+                                ffmpeg,
+                                &req.input_path,
+                                &codec_low,
+                                start,
+                                end,
+                                req.total_source_duration,
+                                false,
+                                false,
+                                &ts_path,
+                                temp_files,
+                            )
+                            .await?;
+                            let esc = escape_ffconcat_path(&ts_path.to_string_lossy());
+                            concat_content.push_str(&format!("file '{esc}'\n"));
+                        } else {
+                            concat_content.push_str(&format!("file '{escaped_src}'\n"));
+                            if start > 0.002 {
+                                concat_content.push_str(&format!("inpoint {start:.6}\n"));
+                            }
+                            if end < req.total_source_duration - 0.08 {
+                                concat_content.push_str(&format!("outpoint {end:.6}\n"));
+                            }
                         }
                     }
                     SmartPiece::ReencodeClip {
@@ -617,15 +691,61 @@ impl ExportManager {
                 .map_err(|e| format!("写入帧精确分段清单失败: {e}"))?;
             temp_files.push(concat_path.clone());
 
-            primary_input_args.push("-f".into());
-            primary_input_args.push("concat".into());
-            primary_input_args.push("-safe".into());
-            primary_input_args.push("0".into());
-            primary_input_args.push("-auto_convert".into());
-            primary_input_args.push("1".into());
-            primary_input_args.push("-i".into());
-            primary_input_args.push(concat_path.to_string_lossy().to_string());
-            args.extend(primary_input_args.clone());
+            let mut vid_input_args = vec![
+                "-f".into(),
+                "concat".into(),
+                "-safe".into(),
+                "0".into(),
+                "-auto_convert".into(),
+                "1".into(),
+                "-i".into(),
+                concat_path.to_string_lossy().to_string(),
+            ];
+            args.extend(vid_input_args.drain(..));
+
+            if use_annexb_ts_splice {
+                // Input 0 is video-only Annex-B `.ts`; attach Input 1 for untouched original audio & all subtitles!
+                if req.is_full_file {
+                    primary_input_args = vec!["-i".into(), req.input_path.clone()];
+                } else {
+                    let media_concat = std::env::temp_dir()
+                        .join(format!("hdrcut_mediasrc_{}.ffconcat", uuid::Uuid::new_v4()));
+                    let mut mbody = String::from("ffconcat version 1.0\n");
+                    for seg in &req.kept_segments {
+                        mbody.push_str(&format!("file '{escaped_src}'\n"));
+                        if seg.start > 0.002 {
+                            mbody.push_str(&format!("inpoint {:.6}\n", seg.start));
+                        }
+                        if seg.end < req.total_source_duration - 0.08 {
+                            mbody.push_str(&format!("outpoint {:.6}\n", seg.end));
+                        }
+                    }
+                    std::fs::write(&media_concat, &mbody)
+                        .map_err(|e| format!("写入音字幕分段清单失败: {e}"))?;
+                    temp_files.push(media_concat.clone());
+                    primary_input_args = vec![
+                        "-f".into(),
+                        "concat".into(),
+                        "-safe".into(),
+                        "0".into(),
+                        "-i".into(),
+                        media_concat.to_string_lossy().to_string(),
+                    ];
+                }
+                args.extend(primary_input_args.clone());
+                media_source_input_idx = 1;
+            } else {
+                primary_input_args = vec![
+                    "-f".into(),
+                    "concat".into(),
+                    "-safe".into(),
+                    "0".into(),
+                    "-auto_convert".into(),
+                    "1".into(),
+                    "-i".into(),
+                    concat_path.to_string_lossy().to_string(),
+                ];
+            }
         } else if req.kept_segments.len() == 1 {
             // Single kept range (keyframe-only mode): direct fast input seeking with zero temp file!
             let seg = &req.kept_segments[0];
@@ -672,13 +792,16 @@ impl ExportManager {
         }
 
         // Register extra inputs:
-        // Input 0 = main video (+ internal audio/subtitles)
-        // Input 1.. = imported external audio files
-        // Input N.. = imported external subtitle files
-        let mut next_input_idx: usize = 1;
+        // Input 0 = main video (or video-only Annex-B `.ts` concat when `use_annexb_ts_splice`);
+        // Input `media_source_input_idx` (0 or 1) = internal audio/subtitles source.
+        let mut next_input_idx: usize = if use_annexb_ts_splice { 2 } else { 1 };
         // Attach external audio inputs (untouched ones use fast copy-ready inputs; edited ones use raw uncut inputs)
         let mut ext_audio_input_indices: Vec<Option<usize>> = Vec::new();
-        let mut raw_source_input_idx: Option<usize> = None;
+        let mut raw_source_input_idx: Option<usize> = if use_annexb_ts_splice && req.is_full_file {
+            Some(1)
+        } else {
+            None
+        };
         let mut raw_ext_audio_map: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
 
@@ -1025,12 +1148,14 @@ impl ExportManager {
                         mix_inputs.push_str(&format!("[{pad}]"));
                     } else if src.gain_db.abs() > 0.05 {
                         filter_parts.push(format!(
-                            "[0:a:{src_aidx}]volume={:.2}dB[{label}]",
+                            "[{media_source_input_idx}:a:{src_aidx}]volume={:.2}dB[{label}]",
                             src.gain_db
                         ));
                         mix_inputs.push_str(&format!("[{label}]"));
                     } else {
-                        filter_parts.push(format!("[0:a:{src_aidx}]anull[{label}]"));
+                        filter_parts.push(format!(
+                            "[{media_source_input_idx}:a:{src_aidx}]anull[{label}]"
+                        ));
                         mix_inputs.push_str(&format!("[{label}]"));
                     }
                     valid_count += 1;
@@ -1080,7 +1205,7 @@ impl ExportManager {
                 .unwrap_or(false);
             if is_hevc {
                 args.push("-tag:v".into());
-                args.push("hvc1".into());
+                args.push(if use_annexb_ts_splice { "hev1" } else { "hvc1" }.into());
             }
         }
 
@@ -1102,9 +1227,9 @@ impl ExportManager {
                 }
             } else {
                 let audio_in_idx = if req.is_full_file && has_mosaics {
-                    raw_source_input_idx.unwrap_or(0)
+                    raw_source_input_idx.unwrap_or(media_source_input_idx)
                 } else {
-                    0
+                    media_source_input_idx
                 };
                 args.push("-map".into());
                 args.push(format!("{audio_in_idx}:a:{}", track.audio_index));
@@ -1233,7 +1358,11 @@ impl ExportManager {
                     let Some(s_idx) = sub.subtitle_index else {
                         continue;
                     };
-                    let in_idx = int_sub_input_indices.get(pos).copied().flatten().unwrap_or(0);
+                    let in_idx = int_sub_input_indices
+                        .get(pos)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(media_source_input_idx);
                     format!("{in_idx}:s:{s_idx}")
                 };
 
@@ -1309,7 +1438,7 @@ impl ExportManager {
                 if is_mp4 {
                     if matches!(c.as_str(), "mov_text" | "tx3g") {
                         args.push("-map".into());
-                        args.push(format!("0:s:{src_s_idx}"));
+                        args.push(format!("{media_source_input_idx}:s:{src_s_idx}"));
                         args.push(format!("-c:s:{out_sub_idx}"));
                         args.push("copy".into());
                         out_sub_idx += 1;
@@ -1318,7 +1447,7 @@ impl ExportManager {
                         "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "text" | "ttml"
                     ) {
                         args.push("-map".into());
-                        args.push(format!("0:s:{src_s_idx}"));
+                        args.push(format!("{media_source_input_idx}:s:{src_s_idx}"));
                         args.push(format!("-c:s:{out_sub_idx}"));
                         args.push("mov_text".into());
                         out_sub_idx += 1;
@@ -1344,13 +1473,13 @@ impl ExportManager {
 
                     if is_mkv_native {
                         args.push("-map".into());
-                        args.push(format!("0:s:{src_s_idx}"));
+                        args.push(format!("{media_source_input_idx}:s:{src_s_idx}"));
                         args.push(format!("-c:s:{out_sub_idx}"));
                         args.push("copy".into());
                         out_sub_idx += 1;
                     } else if is_convertible_text {
                         args.push("-map".into());
-                        args.push(format!("0:s:{src_s_idx}"));
+                        args.push(format!("{media_source_input_idx}:s:{src_s_idx}"));
                         args.push(format!("-c:s:{out_sub_idx}"));
                         args.push("srt".into());
                         out_sub_idx += 1;
@@ -1361,7 +1490,7 @@ impl ExportManager {
 
         if req.is_full_file {
             args.push("-map_chapters".into());
-            args.push("0".into());
+            args.push(media_source_input_idx.to_string());
         } else {
             args.push("-map_chapters".into());
             args.push("-1".into());
@@ -1691,59 +1820,236 @@ impl ExportManager {
                 if !is_compat {
                     normalized_count += 1;
                 }
-                let msg = format!(
-                    "硬件加速渲染打码片段 [{}/{}]（未打码片段保持 100% 零重编码）...",
-                    idx + 1,
-                    total_clips
-                );
-                let _ = app.emit(
-                    "export-progress",
-                    ExportProgressEvent {
-                        status: "running".into(),
-                        percent: step_base,
-                        out_time_sec: 0.0,
-                        expected_duration_sec: expected_duration,
-                        speed: "准备打码...".into(),
-                        written_bytes: 0,
-                        message: msg.clone(),
+
+                // TRUE GOP-LEVEL ZERO-REENCODE SPLITTING FOR LONG COMPATIBLE CLIPS!
+                // If Clip 1 is e.g. 26m50s 4K HEVC with only a 10s mosaic, keep the other 26m40s 100% `-c:v copy`
+                // via Annex-B MPEG-TS and hardware-encode ONLY the short mosaicked GOP window(s)!
+                let mut gop_split_handled = false;
+                if is_compat && use_annexb_ts && clip_dur > 15.0 {
+                    let mut clip_kfs = clip.keyframes.clone();
+                    if clip_kfs.is_empty() {
+                        for mt in clip_tracks {
+                            if let Ok(k1) =
+                                probe_keyframes_near(&clip.file_path, mt.start_time, 20.0).await
+                            {
+                                clip_kfs.extend(k1);
+                            }
+                            if let Ok(k2) =
+                                probe_keyframes_near(&clip.file_path, mt.end_time, 20.0).await
+                            {
+                                clip_kfs.extend(k2);
+                            }
+                        }
+                        clip_kfs.sort_by(|a, b| {
+                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        clip_kfs.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+                    }
+                    let clip_fps = clip
+                        .fps
+                        .or_else(|| primary.fps)
+                        .filter(|f| *f >= 1.0 && *f <= 240.0)
+                        .unwrap_or(30.0);
+                    let sub_pieces = split_smart_plan_for_mosaics(
+                        vec![SmartPiece::CopySource {
+                            start: clip.source_start,
+                            end: clip.source_end,
+                        }],
+                        clip_tracks,
+                        &clip_kfs,
+                        clip.source_end,
+                        clip_fps,
+                    );
+                    let has_copy_sub = sub_pieces
+                        .iter()
+                        .any(|p| matches!(p, SmartPiece::CopySource { .. }));
+                    let reenc_sub_dur: f64 = sub_pieces
+                        .iter()
+                        .map(|p| match p {
+                            SmartPiece::ReencodeClip { duration, .. } => *duration,
+                            SmartPiece::CopySource { .. } => 0.0,
+                        })
+                        .sum();
+
+                    if has_copy_sub && reenc_sub_dur < clip_dur * 0.72 {
+                        gop_split_handled = true;
+                        let sub_total = sub_pieces.len().max(1);
+                        for (sidx, sp) in sub_pieces.into_iter().enumerate() {
+                            if *self.cancelled.lock() {
+                                return self.emit_cancelled(app, req, expected_duration);
+                            }
+                            let sub_base = step_base + (sidx as f64 / sub_total as f64) * step_span;
+                            let sub_span = step_span / sub_total as f64;
+                            match sp {
+                                SmartPiece::CopySource { start, end } => {
+                                    let _ = app.emit(
+                                        "export-progress",
+                                        ExportProgressEvent {
+                                            status: "running".into(),
+                                            percent: sub_base,
+                                            out_time_sec: 0.0,
+                                            expected_duration_sec: expected_duration,
+                                            speed: "无损直拷".into(),
+                                            written_bytes: 0,
+                                            message: format!(
+                                                "片段 [{}/{}] 无损直拷未打码区间 ({}/{})（100% 零重编码）...",
+                                                idx + 1,
+                                                total_clips,
+                                                sidx + 1,
+                                                sub_total
+                                            ),
+                                            output_path: req.output_path.clone(),
+                                            eta_sec: None,
+                                            write_bytes_per_sec: None,
+                                            elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
+                                        },
+                                    );
+                                    let ts_part = std::env::temp_dir().join(format!(
+                                        "hdrcut_mcopy_{}_{}_{}.ts",
+                                        idx,
+                                        sidx,
+                                        uuid::Uuid::new_v4()
+                                    ));
+                                    temp_files.push(ts_part.clone());
+                                    self.prepare_lossless_copy_ts_slice(
+                                        ffmpeg,
+                                        &clip.file_path,
+                                        &primary_codec,
+                                        start,
+                                        end,
+                                        clip.source_end,
+                                        any_has_audio,
+                                        clip.has_audio,
+                                        &ts_part,
+                                        temp_files,
+                                    )
+                                    .await?;
+                                    let esc = escape_ffconcat_path(&ts_part.to_string_lossy());
+                                    manifest.push_str(&format!("file '{esc}'\n"));
+                                }
+                                SmartPiece::ReencodeClip {
+                                    start, duration, ..
+                                } => {
+                                    let msg = format!(
+                                        "片段 [{}/{}] 局部打码硬件加速编码 ({}/{})（未打码区间零重编码）...",
+                                        idx + 1,
+                                        total_clips,
+                                        sidx + 1,
+                                        sub_total
+                                    );
+                                    let _ = app.emit(
+                                        "export-progress",
+                                        ExportProgressEvent {
+                                            status: "running".into(),
+                                            percent: sub_base,
+                                            out_time_sec: 0.0,
+                                            expected_duration_sec: expected_duration,
+                                            speed: "准备打码...".into(),
+                                            written_bytes: 0,
+                                            message: msg.clone(),
+                                            output_path: req.output_path.clone(),
+                                            eta_sec: None,
+                                            write_bytes_per_sec: None,
+                                            elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
+                                        },
+                                    );
+                                    let mut sub_clip = clip.clone();
+                                    sub_clip.source_start = start;
+                                    sub_clip.source_end = start + duration;
+                                    let ts_part = std::env::temp_dir().join(format!(
+                                        "hdrcut_mgop_{}_{}_{}.ts",
+                                        idx,
+                                        sidx,
+                                        uuid::Uuid::new_v4()
+                                    ));
+                                    temp_files.push(ts_part.clone());
+                                    let reporter = crate::mosaic_render::MosaicProgressReporter {
+                                        app: app.clone(),
+                                        output_path: req.output_path.clone(),
+                                        expected_duration,
+                                        pct_base: sub_base,
+                                        pct_span: sub_span,
+                                        message: msg,
+                                        started: total_started,
+                                    };
+                                    crate::mosaic_render::encode_multiclip_mosaic_segment(
+                                        ffmpeg,
+                                        primary,
+                                        req.video_meta.as_ref(),
+                                        &sub_clip,
+                                        clip_tracks,
+                                        duration,
+                                        any_has_audio,
+                                        "mpegts",
+                                        &ts_part,
+                                        &self.active_pid,
+                                        &self.cancelled,
+                                        Some(&reporter),
+                                    )
+                                    .await?;
+                                    let esc = escape_ffconcat_path(&ts_part.to_string_lossy());
+                                    manifest.push_str(&format!("file '{esc}'\n"));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !gop_split_handled {
+                    let msg = format!(
+                        "硬件加速渲染打码片段 [{}/{}]（未打码片段保持 100% 零重编码）...",
+                        idx + 1,
+                        total_clips
+                    );
+                    let _ = app.emit(
+                        "export-progress",
+                        ExportProgressEvent {
+                            status: "running".into(),
+                            percent: step_base,
+                            out_time_sec: 0.0,
+                            expected_duration_sec: expected_duration,
+                            speed: "准备打码...".into(),
+                            written_bytes: 0,
+                            message: msg.clone(),
+                            output_path: req.output_path.clone(),
+                            eta_sec: None,
+                            write_bytes_per_sec: None,
+                            elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
+                        },
+                    );
+                    let tmp_clip = std::env::temp_dir().join(format!(
+                        "hdrcut_mmosaic_{}_{}.{temp_ext}",
+                        idx,
+                        uuid::Uuid::new_v4()
+                    ));
+                    temp_files.push(tmp_clip.clone());
+                    let reporter = crate::mosaic_render::MosaicProgressReporter {
+                        app: app.clone(),
                         output_path: req.output_path.clone(),
-                        eta_sec: None,
-                        write_bytes_per_sec: None,
-                        elapsed_sec: Some(total_started.elapsed().as_secs_f64()),
-                    },
-                );
-                let tmp_clip = std::env::temp_dir().join(format!(
-                    "hdrcut_mmosaic_{}_{}.{temp_ext}",
-                    idx,
-                    uuid::Uuid::new_v4()
-                ));
-                temp_files.push(tmp_clip.clone());
-                let reporter = crate::mosaic_render::MosaicProgressReporter {
-                    app: app.clone(),
-                    output_path: req.output_path.clone(),
-                    expected_duration,
-                    pct_base: step_base,
-                    pct_span: step_span,
-                    message: msg,
-                    started: total_started,
-                };
-                crate::mosaic_render::encode_multiclip_mosaic_segment(
-                    ffmpeg,
-                    primary,
-                    req.video_meta.as_ref(),
-                    clip,
-                    clip_tracks,
-                    clip_dur,
-                    any_has_audio,
-                    temp_fmt,
-                    &tmp_clip,
-                    &self.active_pid,
-                    &self.cancelled,
-                    Some(&reporter),
-                )
-                .await?;
-                let esc = escape_ffconcat_path(&tmp_clip.to_string_lossy());
-                manifest.push_str(&format!("file '{esc}'\n"));
+                        expected_duration,
+                        pct_base: step_base,
+                        pct_span: step_span,
+                        message: msg,
+                        started: total_started,
+                    };
+                    crate::mosaic_render::encode_multiclip_mosaic_segment(
+                        ffmpeg,
+                        primary,
+                        req.video_meta.as_ref(),
+                        clip,
+                        clip_tracks,
+                        clip_dur,
+                        any_has_audio,
+                        temp_fmt,
+                        &tmp_clip,
+                        &self.active_pid,
+                        &self.cancelled,
+                        Some(&reporter),
+                    )
+                    .await?;
+                    let esc = escape_ffconcat_path(&tmp_clip.to_string_lossy());
+                    manifest.push_str(&format!("file '{esc}'\n"));
+                }
             } else if is_compat {
                 // Keep video 100% lossless (-c:v copy) while aligning container/Annex-B headers with siblings
                 let _ = app.emit(
@@ -2050,6 +2356,105 @@ impl ExportManager {
             },
         );
         Ok(req.output_path.clone())
+    }
+
+    /// Extracts an exact keyframe-aligned slice `[start, end]` with 100% `-c:v copy` (ZERO video re-encoding!)
+    /// into an Annex-B MPEG-TS segment (`hevc_mp4toannexb` / `h264_mp4toannexb`) using an `ffconcat` inpoint/outpoint
+    /// descriptor so seeking never snaps back to an earlier GOP and packet 0 always carries in-band VPS/SPS/PPS!
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_lossless_copy_ts_slice(
+        &self,
+        ffmpeg: &Path,
+        file_path: &str,
+        codec_low: &str,
+        start: f64,
+        end: f64,
+        source_duration: f64,
+        want_audio: bool,
+        has_audio: bool,
+        out_path: &Path,
+        temp_files: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
+        let esc = escape_ffconcat_path(file_path);
+        let mut slice_manifest = format!("ffconcat version 1.0\nfile '{esc}'\n");
+        if start > 0.005 {
+            slice_manifest.push_str(&format!("inpoint {start:.6}\n"));
+        }
+        if source_duration <= 0.05 || end < source_duration - 0.08 {
+            // Pull outpoint back by ~12ms so the exact boundary keyframe belongs to the following mosaic GOP
+            let safe_out = (end - 0.012).max(start + 0.02);
+            slice_manifest.push_str(&format!("outpoint {safe_out:.6}\n"));
+        }
+        let slice_ff = std::env::temp_dir()
+            .join(format!("hdrcut_ts_slice_{}.ffconcat", uuid::Uuid::new_v4()));
+        std::fs::write(&slice_ff, &slice_manifest)
+            .map_err(|e| format!("写入无损切片清单失败: {e}"))?;
+        temp_files.push(slice_ff.clone());
+
+        let dur = (end - start).max(0.05);
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-f".into(),
+            "concat".into(),
+            "-safe".into(),
+            "0".into(),
+            "-i".into(),
+            slice_ff.to_string_lossy().to_string(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-c:v".into(),
+            "copy".into(),
+        ];
+        if codec_low.contains("hevc") || codec_low.contains("265") {
+            args.extend(["-bsf:v".into(), "hevc_mp4toannexb".into()]);
+        } else if codec_low.contains("h264") || codec_low.contains("avc") {
+            args.extend(["-bsf:v".into(), "h264_mp4toannexb".into()]);
+        }
+        if want_audio {
+            if has_audio {
+                args.extend([
+                    "-map".into(),
+                    "0:a:0?".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                ]);
+            } else {
+                args.extend([
+                    "-f".into(),
+                    "lavfi".into(),
+                    "-t".into(),
+                    format!("{dur:.6}"),
+                    "-i".into(),
+                    "anullsrc=r=48000:cl=stereo".into(),
+                    "-map".into(),
+                    "1:a:0".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                    "-shortest".into(),
+                ]);
+            }
+        } else {
+            args.push("-an".into());
+        }
+        args.extend([
+            "-sn".into(),
+            "-dn".into(),
+            "-f".into(),
+            "mpegts".into(),
+            out_path.to_string_lossy().to_string(),
+        ]);
+        self.run_temp_ffmpeg(ffmpeg, &args, "无损直拷未打码区间").await
     }
 
     #[allow(clippy::too_many_arguments)]

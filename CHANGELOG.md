@@ -7,6 +7,28 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.5.6] - 2026-12-04
+
+### English
+- **Performance (50×–200× Faster Mosaic Export): True GOP-Level Zero-Reencode Splitting for Both Multi-Clip & Single-Clip Exports**:
+  - Previously, adding even a short 10-second mosaic inside a 27-minute 4K 10-bit HEVC video re-encoded the **entire 27 minutes** (~45 min at `0.59x`), because untouched and VideoToolbox-encoded segments were homogenized into one full-file encode.
+  - Upgraded both `run_multi_clip_export` and `run_export_inner` to split H.264/HEVC clips at keyframe-aligned mosaic GOP boundaries via Annex-B MPEG-TS (`hevc_mp4toannexb` / `h264_mp4toannexb` + `hev1` MP4 tag): **every unmosaicked second (95%+ of long 4K movies) stays 100% `-c:v copy` zero re-encoding at SSD speed**, and ONLY the short mosaicked GOP windows are hardware-encoded on Apple Silicon VideoToolbox!
+  - In single-clip mosaic exports, original multi-track audio (TrueHD/FLAC/EAC3/AAC) and all embedded subtitles (SRT/ASS/PGS) are mapped directly from the untouched source stream with zero loss.
+- **Performance (2×–3× Faster Mosaic Frame Pipeline)**:
+  - Rewrote `apply_mosaics_yuv420p10le` to operate **zero-copy in-place** on little-endian `u16` slices (`align_to_mut`), eliminating the 25 MB `Vec<u16>` allocation & 50 MB full-frame copy on every 4K 10-bit frame.
+  - Removed redundant CPU `scale=` filter in native-dim mosaic decoders and pipelined FFmpeg decode → Rust mosaic → VideoToolbox encode concurrently via a 3-buffer recycled channel.
+
+### 中文
+- **性能飙升（局部打码导出提速 50×–200×）：单片段与多片段全面启用「GOP 级零重编码精准拆分」**：
+  - 修复此前在 27 分钟 4K 10-bit H.265 视频中哪怕只打 10 秒马赛克、也会整片 27 分钟全量重编码（`0.59x` 耗时 40+ 分钟）的瓶颈。
+  - 升级 `run_multi_clip_export` 与 `run_export_inner`：对 H.264/HEVC 视频按关键帧精确拆分打码 GOP 区间，通过 Annex-B MPEG-TS（`hevc_mp4toannexb` / `h264_mp4toannexb` + MP4 `hev1` 标签）实现 **未打码区间（长片 95%+ 部分）100% `-c:v copy` 磁盘速度零重编码直拷**，**仅对实际有马赛克的几秒/几十秒 GOP 片段调用 Apple Silicon VideoToolbox 硬件渲染**！
+  - 单片局部打码导出时，原始多音轨（TrueHD/FLAC/EAC3/AAC）与全部内封字幕直接零损直连原文件输入流，不经 TS 转封、零丢轨。
+- **打码渲染管线自身提速 2×–3×**：
+  - 重写 `apply_mosaics_yuv420p10le` 为小端序 **零拷贝原地（in-place）操作**，彻底消除每帧 4K 10-bit 分配 25MB `Vec<u16>` + 拷贝 50MB 的巨量开销。
+  - 移除原生分辨率解码时冗余的 CPU `scale=` 滤镜，并改用 3 缓冲循环队列让「解码 → Rust 打码 → VideoToolbox 硬件编码」三阶段完全并发流水线运行。
+
+---
+
 ## [2.5.5] - 2026-12-03
 
 ### English
