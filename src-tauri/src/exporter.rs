@@ -2161,14 +2161,252 @@ impl ExportManager {
             "0".into(),
             "-i".into(),
             concat_path.to_string_lossy().to_string(),
-            "-map".into(),
-            "0:v:0".into(),
         ];
-        if any_has_audio {
-            args.extend(["-map".into(), "0:a:0?".into()]);
+
+        // Attach subtitle inputs (primary clip internal subtitles + imported external subtitle files)
+        // so multi-clip exports preserve ALL enabled subtitles (titles, languages, defaults, delays)!
+        let mut next_in_idx: usize = 1;
+        let out_is_mp4_final = is_mp4 && !needs_intermediate_target;
+
+        // Collect primary source clip timeline spans so internal subtitles stay aligned even if trimmed/cut
+        let mut primary_spans: Vec<(f64, f64, f64)> = Vec::new();
+        {
+            let mut cur_tl = 0.0_f64;
+            for c in &merged {
+                let d = (c.source_end - c.source_start).max(0.05);
+                if c.file_path == req.input_path {
+                    primary_spans.push((cur_tl, c.source_start, c.source_end));
+                }
+                cur_tl += d;
+            }
         }
-        args.extend(["-c".into(), "copy".into()]);
-        if !needs_intermediate_target && is_mp4 {
+        let build_primary_sub_input =
+            |delay_sec: f64, temp_files: &mut Vec<PathBuf>| -> Result<Vec<String>, String> {
+                if primary_spans.len() <= 1 {
+                    let (tl_s, src_s, src_e) = primary_spans
+                        .first()
+                        .copied()
+                        .unwrap_or((0.0, 0.0, req.total_source_duration));
+                    let total_shift = tl_s + delay_sec;
+                    let mut in_args: Vec<String> = Vec::new();
+                    if total_shift.abs() > 0.001 {
+                        in_args.extend(["-itsoffset".into(), format!("{total_shift:.3}")]);
+                    }
+                    if src_s > 0.005 {
+                        in_args.extend(["-ss".into(), format!("{src_s:.6}")]);
+                    }
+                    let span_dur = (src_e - src_s).max(0.05);
+                    if req.total_source_duration > 0.05 && src_e < req.total_source_duration - 0.1 {
+                        in_args.extend(["-t".into(), format!("{span_dur:.6}")]);
+                    }
+                    in_args.extend(["-i".into(), req.input_path.clone()]);
+                    Ok(in_args)
+                } else {
+                    let sub_ff = std::env::temp_dir()
+                        .join(format!("hdrcut_msub_{}.ffconcat", uuid::Uuid::new_v4()));
+                    let esc = escape_ffconcat_path(&req.input_path);
+                    let mut body = String::from("ffconcat version 1.0\n");
+                    for &(_, src_s, src_e) in &primary_spans {
+                        body.push_str(&format!("file '{esc}'\n"));
+                        if src_s > 0.002 {
+                            body.push_str(&format!("inpoint {src_s:.6}\n"));
+                        }
+                        if req.total_source_duration > 0.05 && src_e < req.total_source_duration - 0.08
+                        {
+                            body.push_str(&format!("outpoint {src_e:.6}\n"));
+                        }
+                    }
+                    std::fs::write(&sub_ff, &body)
+                        .map_err(|e| format!("写入多片段字幕清单失败: {e}"))?;
+                    temp_files.push(sub_ff.clone());
+                    let mut in_args: Vec<String> = Vec::new();
+                    let total_shift = primary_spans[0].0 + delay_sec;
+                    if total_shift.abs() > 0.001 {
+                        in_args.extend(["-itsoffset".into(), format!("{total_shift:.3}")]);
+                    }
+                    in_args.extend([
+                        "-f".into(),
+                        "concat".into(),
+                        "-safe".into(),
+                        "0".into(),
+                        "-i".into(),
+                        sub_ff.to_string_lossy().to_string(),
+                    ]);
+                    Ok(in_args)
+                }
+            };
+
+        let mut int_sub_in_cache: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut sub_map_entries: Vec<(String, String, String, Option<String>, bool)> = Vec::new();
+
+        if !req.subtitle_tracks.is_empty() {
+            for sub in &req.subtitle_tracks {
+                let c = sub.codec_name.to_lowercase();
+                let target_codec: Option<&str> = if out_is_mp4_final {
+                    if matches!(c.as_str(), "mov_text" | "tx3g") {
+                        Some("copy")
+                    } else if matches!(
+                        c.as_str(),
+                        "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "text" | "ttml"
+                    ) {
+                        Some("mov_text")
+                    } else {
+                        None
+                    }
+                } else if matches!(
+                    c.as_str(),
+                    "subrip"
+                        | "srt"
+                        | "ass"
+                        | "ssa"
+                        | "hdmv_pgs_subtitle"
+                        | "dvd_subtitle"
+                        | "webvtt"
+                        | "dvb_subtitle"
+                        | "hdmv_text_subtitle"
+                        | "arib_caption"
+                ) {
+                    Some("copy")
+                } else if matches!(
+                    c.as_str(),
+                    "mov_text" | "tx3g" | "text" | "ttml" | "eia_608" | "eia_708" | "scc" | "stl"
+                ) {
+                    Some("srt")
+                } else {
+                    None
+                };
+                let Some(tc) = target_codec else {
+                    continue;
+                };
+
+                if sub.source_kind == "external" {
+                    let Some(ref fp) = sub.file_path else {
+                        continue;
+                    };
+                    if !Path::new(fp).is_file() {
+                        continue;
+                    }
+                    if sub.delay_sec.abs() > 0.001 {
+                        args.extend(["-itsoffset".into(), format!("{:.3}", sub.delay_sec)]);
+                    }
+                    args.extend(["-i".into(), fp.clone()]);
+                    let in_idx = next_in_idx;
+                    next_in_idx += 1;
+                    sub_map_entries.push((
+                        format!("{in_idx}:s:0"),
+                        tc.to_string(),
+                        sub.title.clone(),
+                        sub.language.clone(),
+                        sub.is_default,
+                    ));
+                } else if let Some(s_idx) = sub.subtitle_index {
+                    let key = format!("{:.3}", sub.delay_sec);
+                    let in_idx = if let Some(&existing) = int_sub_in_cache.get(&key) {
+                        existing
+                    } else {
+                        let in_args = build_primary_sub_input(sub.delay_sec, temp_files)?;
+                        args.extend(in_args);
+                        let idx = next_in_idx;
+                        next_in_idx += 1;
+                        int_sub_in_cache.insert(key, idx);
+                        idx
+                    };
+                    sub_map_entries.push((
+                        format!("{in_idx}:s:{s_idx}"),
+                        tc.to_string(),
+                        sub.title.clone(),
+                        sub.language.clone(),
+                        sub.is_default,
+                    ));
+                }
+            }
+        } else if req.keep_subtitles && !req.subtitle_codecs.is_empty() {
+            let in_args = build_primary_sub_input(0.0, temp_files)?;
+            args.extend(in_args);
+            let in_idx = next_in_idx;
+            for (s_idx, codec) in req.subtitle_codecs.iter().enumerate() {
+                let c = codec.to_lowercase();
+                let target_codec: Option<&str> = if out_is_mp4_final {
+                    if matches!(c.as_str(), "mov_text" | "tx3g") {
+                        Some("copy")
+                    } else if matches!(
+                        c.as_str(),
+                        "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "text" | "ttml"
+                    ) {
+                        Some("mov_text")
+                    } else {
+                        None
+                    }
+                } else if matches!(
+                    c.as_str(),
+                    "subrip"
+                        | "srt"
+                        | "ass"
+                        | "ssa"
+                        | "hdmv_pgs_subtitle"
+                        | "dvd_subtitle"
+                        | "webvtt"
+                        | "dvb_subtitle"
+                        | "hdmv_text_subtitle"
+                        | "arib_caption"
+                ) {
+                    Some("copy")
+                } else if matches!(
+                    c.as_str(),
+                    "mov_text" | "tx3g" | "text" | "ttml" | "eia_608" | "eia_708" | "scc" | "stl"
+                ) {
+                    Some("srt")
+                } else {
+                    None
+                };
+                if let Some(tc) = target_codec {
+                    sub_map_entries.push((
+                        format!("{in_idx}:s:{s_idx}"),
+                        tc.to_string(),
+                        String::new(),
+                        None,
+                        s_idx == 0,
+                    ));
+                }
+            }
+        }
+
+        args.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
+        if any_has_audio {
+            args.extend(["-map".into(), "0:a:0?".into(), "-c:a".into(), "copy".into()]);
+        }
+
+        let mut embedded_sub_meta: Vec<(String, String, Option<String>, bool)> = Vec::new();
+        for (out_sub_idx, (map_spec, tc, title, lang, is_def)) in
+            sub_map_entries.into_iter().enumerate()
+        {
+            embedded_sub_meta.push((tc.clone(), title.clone(), lang.clone(), is_def));
+            args.extend([
+                "-map".into(),
+                map_spec,
+                format!("-c:s:{out_sub_idx}"),
+                tc,
+            ]);
+            if !title.trim().is_empty() {
+                args.push(format!("-metadata:s:s:{out_sub_idx}"));
+                args.push(format!("title={}", title.trim()));
+                if out_is_mp4_final {
+                    args.push(format!("-metadata:s:s:{out_sub_idx}"));
+                    args.push(format!("handler_name={}", title.trim()));
+                }
+            }
+            if let Some(ref l) = lang {
+                if !l.trim().is_empty() {
+                    args.push(format!("-metadata:s:s:{out_sub_idx}"));
+                    args.push(format!("language={}", l.trim()));
+                }
+            }
+            args.push(format!("-disposition:s:{out_sub_idx}"));
+            args.push(if is_def { "default".into() } else { "0".into() });
+        }
+
+        if out_is_mp4_final {
             if use_annexb_ts && (primary_codec.contains("hevc") || primary_codec.contains("265")) {
                 // `hev1` permits in-band VPS/SPS/PPS at splice points in MP4 containers
                 args.extend(["-tag:v".into(), "hev1".into()]);
@@ -2302,6 +2540,35 @@ impl ExportManager {
                 end: expected_duration,
             }];
             sub_req.keyframes.clear();
+            // All selected internal & external subtitles are already embedded into `stitch_out` at 0..N
+            if !embedded_sub_meta.is_empty() {
+                sub_req.subtitle_tracks = embedded_sub_meta
+                    .iter()
+                    .enumerate()
+                    .map(|(si, (tc, title, lang, is_def))| ExportSubtitleTrack {
+                        source_kind: "internal".into(),
+                        subtitle_index: Some(si),
+                        file_path: None,
+                        codec_name: if tc == "copy" {
+                            req.subtitle_tracks
+                                .get(si)
+                                .map(|s| s.codec_name.clone())
+                                .unwrap_or_else(|| "subrip".into())
+                        } else {
+                            tc.clone()
+                        },
+                        title: title.clone(),
+                        language: lang.clone(),
+                        is_default: *is_def,
+                        delay_sec: 0.0,
+                    })
+                    .collect();
+                sub_req.subtitle_codecs = sub_req
+                    .subtitle_tracks
+                    .iter()
+                    .map(|s| s.codec_name.clone())
+                    .collect();
+            }
             if let Some(ref adv_cfg) = sub_req.advanced {
                 return crate::advanced_export::run_advanced_export(
                     app,

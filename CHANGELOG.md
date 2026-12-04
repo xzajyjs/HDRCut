@@ -7,6 +7,19 @@ This project follows Semantic Versioning:
 
 ---
 
+## [2.5.7] - 2026-12-04
+
+### English
+- **Fixed: Multi-Clip Export Dropped All Internal & External Subtitle Tracks**:
+  - Updated `run_multi_clip_export` in `exporter.rs` to attach and map all enabled internal subtitles from the primary source clip (aligned to its timeline spans & offsets even when trimmed/cut) plus all imported external subtitle files onto the final muxed MKV/MP4, preserving exact track titles, language tags, default dispositions, delay offsets, and container-native codecs (`copy` for MKV SRT/ASS/PGS, `mov_text` for MP4).
+
+### 中文
+- **修复：多视频轨拼接导出后所有内封与外挂字幕轨道丢失的问题**：
+  - 修复 `exporter.rs` 中 `run_multi_clip_export` 最终封装阶段仅映射视频轨与音轨、未映射字幕轨的遗漏。
+  - 现已完整保留主视频全部勾选的内封字幕（例如 14 条 SRT/ASS/PGS 字幕，且自动对齐裁剪/切点位置）与全部导入的外挂字幕，保留原有标题、语言代码、默认标记、时间偏移，并按目标容器自动选择无损直拷（MKV）或 `mov_text`（MP4）。
+
+---
+
 ## [2.5.6] - 2026-12-04
 
 ### English
