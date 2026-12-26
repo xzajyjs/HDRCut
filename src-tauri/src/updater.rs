@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
@@ -575,9 +577,10 @@ async fn run_update_pipeline(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (on_before_exit, &download_path);
-        return Err("Automatic installation is only supported on macOS and Windows".into());
+        Err("Automatic installation is only supported on macOS and Windows".into())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     Ok(())
 }
 

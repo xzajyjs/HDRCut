@@ -897,6 +897,9 @@ impl MpvPlayer {
             {
                 let v = core.view.clone();
                 let _ = window.run_on_main_thread(move || {
+                    #[cfg(target_os = "linux")]
+                    v.hide();
+                    #[cfg(not(target_os = "linux"))]
                     v.set_bounds(0.0, 0.0, 0.0, 0.0, 1.0, false);
                 });
             }

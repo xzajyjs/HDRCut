@@ -101,6 +101,12 @@ impl NativeVideoView {
         }
     }
 
+    pub fn hide(&self) {
+        if let Err(err) = self.update_child(None) {
+            eprintln!("Failed to hide the X11 video view: {err}");
+        }
+    }
+
     fn update_child(
         &self,
         rect: Option<ConfigureWindowAux>,
