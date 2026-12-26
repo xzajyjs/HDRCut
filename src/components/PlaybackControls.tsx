@@ -56,6 +56,7 @@ interface PlaybackControlsProps {
   onSetVolume: (vol: number) => void;
   onSetSpeed: (speed: number) => void;
   onToggleHdr: () => void;
+  hdrPassthroughAvailable: boolean;
   onCyclePreviewQuality?: () => void;
   onSelectPreviewAudio: (aid: number) => void;
   onSelectPreviewMix?: (mix: MixedAudioTrackConfig) => void;
@@ -109,6 +110,7 @@ export const PlaybackControls: React.FC<PlaybackControlsProps> = ({
   onSetVolume,
   onSetSpeed,
   onToggleHdr,
+  hdrPassthroughAvailable,
   onCyclePreviewQuality,
   onSelectPreviewAudio,
   onSelectPreviewMix,
@@ -504,7 +506,7 @@ export const PlaybackControls: React.FC<PlaybackControlsProps> = ({
           </button>
         )}
 
-        {isHdrVideo && (
+        {isHdrVideo && (hdrPassthroughAvailable ? (
           <button
             disabled={disabled}
             onClick={onToggleHdr}
@@ -518,7 +520,12 @@ export const PlaybackControls: React.FC<PlaybackControlsProps> = ({
             <Sparkles className="w-3 h-3 shrink-0" />
             <span>{playerState.hdr_passthrough ? t('play.hdrPassthrough') : t('play.sdrTonemap')}</span>
           </button>
-        )}
+        ) : (
+          <span className="h-7 px-2 text-[10px] font-semibold text-zinc-400 flex items-center gap-1 whitespace-nowrap shrink-0">
+            <Sparkles className="w-3 h-3 shrink-0" />
+            {t('play.sdrTonemap')}
+          </span>
+        ))}
 
         <div className="relative flex items-center bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] rounded-md h-7 shrink-0 transition-colors">
           <select

@@ -112,12 +112,17 @@ pub struct ToolStatus {
     pub mkvmerge: Option<String>,
     pub libmpv_available: bool,
     pub libmpv_path: Option<String>,
+    pub hdr_passthrough_available: bool,
 }
 
 pub fn check_tool_status() -> ToolStatus {
+    #[cfg(not(target_os = "linux"))]
     let libmpv_found = find_libmpv_candidates()
         .into_iter()
         .find(|p| p.is_file());
+    // Linux system libraries are usually discovered by soname in the dynamic linker.
+    #[cfg(target_os = "linux")]
+    let libmpv_found = crate::mpv_ffi::LibMpv::load().ok().map(|lib| lib.loaded_path.clone());
 
     ToolStatus {
         ffmpeg: find_binary("ffmpeg").map(|p| p.to_string_lossy().to_string()),
@@ -125,5 +130,6 @@ pub fn check_tool_status() -> ToolStatus {
         mkvmerge: find_binary("mkvmerge").map(|p| p.to_string_lossy().to_string()),
         libmpv_available: libmpv_found.is_some(),
         libmpv_path: libmpv_found.map(|p| p.to_string_lossy().to_string()),
+        hdr_passthrough_available: !cfg!(target_os = "linux"),
     }
 }

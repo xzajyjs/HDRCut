@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "targets": ["deb"],
+    "linux": {
+      "deb": {
+        "depends": ["ffmpeg", "libmpv2", "libgl1", "libegl1", "libgl1-mesa-dri"]
+      }
+    }
+  }
+}

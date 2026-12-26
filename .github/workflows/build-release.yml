@@ -1,4 +1,4 @@
-name: Build & Release (macOS + Windows)
+name: Build & Release (macOS, Windows, Linux)
 
 on:
   push:
@@ -195,9 +195,12 @@ jobs:
           path: dist-release/windows/*.zip
           if-no-files-found: error
 
+  build-linux-x64:
+    uses: ./.github/workflows/build-linux.yml
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-macos-arm64, build-windows-x64]
+    needs: [build-macos-arm64, build-windows-x64, build-linux-x64]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
     runs-on: ubuntu-latest
     steps:
@@ -314,7 +317,8 @@ jobs:
               "\n\n---\n\n"
               "### Downloads / 安装包说明\n"
               f"- **macOS (Apple Silicon arm64)**: `HDRCut-{cur_ver_str}-macos-arm64.dmg` — self-contained (`libmpv`, `ffmpeg`, `ffprobe` bundled). If Gatekeeper warns on first launch, run `xattr -cr /Applications/HDRCut.app`.\n"
-              f"- **Windows (x64 Portable)**: `HDRCut-{cur_ver_str}-windows-x64-portable.zip` — extract and run `HDRCut.exe` directly.\n\n"
+              f"- **Windows (x64 Portable)**: `HDRCut-{cur_ver_str}-windows-x64-portable.zip` — extract and run `HDRCut.exe` directly.\n"
+              f"- **Linux (x86_64, Ubuntu 24.04)**: `HDRCut-{cur_ver_str}-linux-amd64.deb` — install with `sudo apt install ./HDRCut-{cur_ver_str}-linux-amd64.deb`. Requires X11 or XWayland.\n\n"
               f"> 📜 Full release history / 查看所有历史版本更新日志: [CHANGELOG.md](https://github.com/{repo}/blob/main/CHANGELOG.md)\n"
           )
 
@@ -336,3 +340,4 @@ jobs:
           files: |
             release-artifacts/*.dmg
             release-artifacts/*.zip
+            release-artifacts/*.deb

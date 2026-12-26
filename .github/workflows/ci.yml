@@ -22,6 +22,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  linux:
+    uses: ./.github/workflows/build-linux.yml
+
   check:
     name: Test & Build (${{ matrix.os }})
     strategy:
