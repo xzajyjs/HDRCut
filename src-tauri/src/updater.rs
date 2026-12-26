@@ -185,7 +185,15 @@ fn select_platform_asset<'a>(assets: &'a [GithubAsset]) -> Option<&'a GithubAsse
             .find(|a| a.name.ends_with(".zip") && a.name.to_lowercase().contains("windows"))
             .or_else(|| assets.iter().find(|a| a.name.ends_with(".zip")))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        assets.iter().find(|a| a.name.ends_with("-linux-amd64.deb"))
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
     {
         let _ = assets;
         None
@@ -241,7 +249,14 @@ fn check_self_update_capability() -> (bool, Option<String>) {
         }
         (true, None)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        (
+            false,
+            Some("Download the new .deb from GitHub Releases to update".to_string()),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         (false, Some("Unsupported platform for self-update".to_string()))
     }

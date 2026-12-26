@@ -347,6 +347,9 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("无法打开资源管理器: {e}"))?;
     }
+    #[cfg(target_os = "linux")]
+    tauri_plugin_opener::reveal_item_in_dir(&path)
+        .map_err(|e| format!("无法打开文件管理器: {e}"))?;
     Ok(())
 }
 
