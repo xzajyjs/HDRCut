@@ -50,7 +50,8 @@ jobs:
           export HDRCUT_TEST_VIDEO="$RUNNER_TEMP/hdrcut-test.mp4"
           ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x180:rate=24 \
             -t 2 -c:v mpeg4 "$HDRCUT_TEST_VIDEO"
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a cargo test --locked --manifest-path src-tauri/Cargo.toml \
+          HDRCUT_X11_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x720x24' \
+            cargo test --locked --manifest-path src-tauri/Cargo.toml \
             linux_embedded_playback -- --ignored --nocapture
 
       - name: Package the Linux desktop app

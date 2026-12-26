@@ -128,10 +128,10 @@ mod tests {
     use crate::mpv_ffi::{LibMpv, MPV_EVENT_END_FILE, MPV_EVENT_PLAYBACK_RESTART};
     use crate::mpv_player::init_mpv_instance_wid;
     use std::time::{Duration, Instant};
-    use x11rb::protocol::xproto::MapState;
+    use x11rb::protocol::xproto::{ImageFormat, MapState};
 
     #[test]
-    #[ignore = "requires X11, libmpv, and an HDRCUT_TEST_VIDEO fixture"]
+    #[ignore = "requires X11, libmpv, and an HDRCUT_TEST_VIDEO color test pattern"]
     fn linux_embedded_playback() {
         let (connection, screen) = RustConnection::connect(None).unwrap();
         let root = connection.setup().roots[screen].root;
@@ -158,10 +158,24 @@ mod tests {
         let video = std::env::var("HDRCUT_TEST_VIDEO").unwrap();
         let result = lib.run_command(handle, &["loadfile", &video]).map(|_| {
             let deadline = Instant::now() + Duration::from_secs(15);
+            let mut started = false;
             while Instant::now() < deadline {
                 let event = unsafe { &*(lib.wait_event)(handle, 0.1) };
-                if event.event_id == MPV_EVENT_PLAYBACK_RESTART {
-                    return lib.get_prop_i64(handle, "osd-width").unwrap_or(0) > 0;
+                started |= event.event_id == MPV_EVENT_PLAYBACK_RESTART;
+                if started
+                    && view
+                        .connection
+                        .get_image(ImageFormat::Z_PIXMAP, view.child, 0, 0, 320, 180, u32::MAX)
+                        .ok()
+                        .and_then(|request| request.reply().ok())
+                        .is_some_and(|image| {
+                            image
+                                .data
+                                .chunks_exact(4)
+                                .any(|pixel| pixel[0] != pixel[1] || pixel[1] != pixel[2])
+                        })
+                {
+                    return true;
                 }
                 if event.event_id == MPV_EVENT_END_FILE {
                     break;

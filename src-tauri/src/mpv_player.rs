@@ -1442,7 +1442,10 @@ pub(super) fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle,
 
     #[cfg(target_os = "linux")]
     {
-        let _ = lib.set_option_str(handle, "vo", "gpu");
+        // Virtual desktops can report a working EGL context without presenting frames.
+        let software = std::env::var("HDRCUT_X11_SOFTWARE").as_deref() == Ok("1");
+        let _ = lib.set_option_str(handle, "vo", if software { "x11" } else { "gpu,x11" });
+        let _ = lib.set_option_str(handle, "hwdec", if software { "no" } else { "auto-safe" });
         let _ = lib.set_option_str(handle, "gpu-api", "opengl");
         let _ = lib.set_option_str(handle, "gpu-context", "x11egl");
         let _ = lib.set_option_str(handle, "target-prim", "bt.709");
@@ -1453,10 +1456,10 @@ pub(super) fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle,
     {
         let _ = lib.set_option_str(handle, "vo", "gpu-next");
         let _ = lib.set_option_str(handle, "gpu-api", "d3d11");
+        let _ = lib.set_option_str(handle, "hwdec", "auto-safe");
         let _ = lib.set_option_str(handle, "target-colorspace-hint", "yes");
         let _ = lib.set_option_str(handle, "tone-mapping", "spline");
     }
-    let _ = lib.set_option_str(handle, "hwdec", "auto-safe");
     let _ = lib.set_option_str(handle, "hdr-compute-peak", "yes");
 
     let _ = lib.set_option_str(handle, "hr-seek", "yes");

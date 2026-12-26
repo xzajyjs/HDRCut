@@ -78,7 +78,8 @@ Download your platform's installer from **[GitHub Releases](https://github.com/x
   - Unzip to any folder and double-click `HDRCut.exe` (uses the built-in Windows 10/11 Edge WebView2 runtime).
 - **Linux (Ubuntu 24.04, x86_64)**: `HDRCut-<version>-linux-amd64.deb`
   - Run `sudo apt install ./HDRCut-<version>-linux-amd64.deb` to install HDRCut and its system dependencies.
-  - Use an X11 session or enable XWayland in your Wayland session. HDR sources are tone-mapped to SDR in the preview. Download a new `.deb` from Releases to update. Install `mkvtoolnix` if you use MKVToolNix workflows.
+  - Use an X11 session or enable XWayland in your Wayland session. The OpenGL preview tone-maps HDR sources to SDR. If playback appears black on a virtual desktop, start the app with `HDRCUT_X11_SOFTWARE=1 hdrcut` to use X11 software rendering.
+  - Download a new `.deb` from Releases to update. Install `mkvtoolnix` if you use MKVToolNix workflows.
 
 ---
 

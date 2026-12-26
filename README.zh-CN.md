@@ -77,7 +77,8 @@ HDRCut 同时面向日常 **SDR** 片段与超大容量 **4K HDR（HDR10 / HLG /
   - 解压至任意目录，双击运行 `HDRCut.exe` 即可（依赖 Windows 10/11 自带的 Edge WebView2 运行时）。
 - **Linux（Ubuntu 24.04，x86_64）**：`HDRCut-<version>-linux-amd64.deb`
   - 运行 `sudo apt install ./HDRCut-<version>-linux-amd64.deb`，同时安装所需的系统依赖。
-  - 使用 X11 桌面，或在 Wayland 会话中启用 XWayland。HDR 素材在预览时映射为 SDR。升级时从 Releases 下载新的 `.deb`。使用 MKVToolNix 相关功能时，请另装 `mkvtoolnix`。
+  - 使用 X11 桌面，或在 Wayland 会话中启用 XWayland。OpenGL 预览会将 HDR 素材映射为 SDR。虚拟桌面播放黑屏时，可通过 `HDRCUT_X11_SOFTWARE=1 hdrcut` 启用 X11 软件渲染。
+  - 升级时从 Releases 下载新的 `.deb`。使用 MKVToolNix 相关功能时，请另装 `mkvtoolnix`。
 
 ---
 
