@@ -37,7 +37,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
-            libmpv2 ffmpeg libgl1 libegl1 libgl1-mesa-dri xvfb xauth xdotool
+            libmpv2 ffmpeg libgl1 libegl1 libgl1-mesa-dri dbus xvfb xauth xdotool
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -63,11 +63,11 @@ jobs:
       - name: Verify that the packaged app opens its desktop window
         run: |
           sudo apt-get install -y ./dist-release/linux/*.deb
-          xvfb-run -a bash -eu -c '
+          LC_ALL=C.UTF-8 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a dbus-run-session -- bash -eu -c '
             /usr/bin/hdrcut > "$RUNNER_TEMP/hdrcut-desktop.log" 2>&1 &
             pid=$!
             trap "kill $pid 2>/dev/null || true" EXIT
-            timeout 30s xdotool search --sync --onlyvisible --name HDRCut || {
+            timeout 30s xdotool search --sync --onlyvisible --name "HDRCut.*Lossless HDR Video" || {
               cat "$RUNNER_TEMP/hdrcut-desktop.log"
               exit 1
             }
