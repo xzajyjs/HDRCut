@@ -545,7 +545,7 @@ impl MpvPlayer {
                 aid: 1,
                 sid: 1,
                 eof_reached: false,
-                hdr_passthrough: true,
+                hdr_passthrough: !cfg!(target_os = "linux"),
             })),
             file_loaded_seq: Arc::new(AtomicU64::new(0)),
             file_end_seq: Arc::new(AtomicU64::new(0)),
@@ -721,6 +721,23 @@ impl MpvPlayer {
                 guard.as_ref().map(|c| c.view.clone())
             };
             if let Some(v) = view {
+                #[cfg(target_os = "linux")]
+                {
+                    let window_handle = window.clone();
+                    let _ = window.with_webview(move |webview| {
+                        v.set_bounds(
+                            &window_handle,
+                            &webview.inner(),
+                            b.x,
+                            b.y,
+                            b.width,
+                            b.height,
+                            b.scale_factor,
+                            b.visible,
+                        );
+                    });
+                }
+                #[cfg(not(target_os = "linux"))]
                 let _ = window.run_on_main_thread(move || {
                     v.set_bounds(b.x, b.y, b.width, b.height, b.scale_factor, b.visible);
                 });
@@ -880,6 +897,9 @@ impl MpvPlayer {
             {
                 let v = core.view.clone();
                 let _ = window.run_on_main_thread(move || {
+                    #[cfg(target_os = "linux")]
+                    v.hide();
+                    #[cfg(not(target_os = "linux"))]
                     v.set_bounds(0.0, 0.0, 0.0, 0.0, 1.0, false);
                 });
             }
@@ -1270,7 +1290,7 @@ impl MpvPlayer {
     pub fn set_hdr_passthrough(&self, window: &WebviewWindow, enabled: bool) -> Result<(), String> {
         let guard = self.core.lock();
         let core = guard.as_ref().ok_or("播放器尚未初始化")?;
-        self.last_state.lock().hdr_passthrough = enabled;
+        self.last_state.lock().hdr_passthrough = enabled && !cfg!(target_os = "linux");
 
         #[cfg(target_os = "macos")]
         {
@@ -1284,12 +1304,14 @@ impl MpvPlayer {
                 enabled,
             );
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = window;
             let val = if enabled { "yes" } else { "no" };
             core.lib.set_prop_str(core.handle, "target-colorspace-hint", val)?;
         }
+        #[cfg(target_os = "linux")]
+        let _ = (core, window);
         Ok(())
     }
 
@@ -1305,16 +1327,20 @@ impl MpvPlayer {
             {
                 c.mac_renderer.shutdown();
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 c.view.destroy();
             }
+            #[cfg(target_os = "linux")]
+            let view = c.view;
             let lib = c.lib;
             let handle_addr = c.handle as usize;
             std::thread::spawn(move || unsafe {
                 let h = handle_addr as MpvHandle;
                 (lib.wakeup)(h);
                 (lib.terminate_destroy)(h);
+                #[cfg(target_os = "linux")]
+                drop(view);
             });
         }
     }
@@ -1390,13 +1416,16 @@ fn init_mpv_instance_macos(lib: &LibMpv) -> Result<MpvHandle, String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle, String> {
+pub(super) fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle, String> {
     let handle = unsafe { (lib.create)() };
     if handle.is_null() {
         return Err("mpv_create() 返回空指针".to_string());
     }
 
-    lib.set_option_i64(handle, "wid", wid)?;
+    if let Err(err) = lib.set_option_i64(handle, "wid", wid) {
+        unsafe { (lib.terminate_destroy)(handle) };
+        return Err(err);
+    }
     let _ = lib.set_option_str(handle, "idle", "yes");
     let _ = lib.set_option_str(handle, "keep-open", "yes");
     let _ = lib.set_option_str(handle, "osc", "no");
@@ -1411,11 +1440,26 @@ fn init_mpv_instance_wid(lib: &LibMpv, wid: i64) -> Result<MpvHandle, String> {
     let _ = lib.set_option_str(handle, "framedrop", "vo");
     let _ = lib.set_option_str(handle, "gapless-audio", "weak");
 
-    let _ = lib.set_option_str(handle, "vo", "gpu-next");
-    let _ = lib.set_option_str(handle, "gpu-api", "d3d11");
-    let _ = lib.set_option_str(handle, "hwdec", "auto-safe");
-    let _ = lib.set_option_str(handle, "target-colorspace-hint", "yes");
-    let _ = lib.set_option_str(handle, "tone-mapping", "spline");
+    #[cfg(target_os = "linux")]
+    {
+        // Virtual desktops can report a working EGL context without presenting frames.
+        let software = std::env::var("HDRCUT_X11_SOFTWARE").as_deref() == Ok("1");
+        let _ = lib.set_option_str(handle, "vo", if software { "x11" } else { "gpu,x11" });
+        let _ = lib.set_option_str(handle, "hwdec", if software { "no" } else { "auto-safe" });
+        let _ = lib.set_option_str(handle, "gpu-api", "opengl");
+        let _ = lib.set_option_str(handle, "gpu-context", "x11egl");
+        let _ = lib.set_option_str(handle, "target-prim", "bt.709");
+        let _ = lib.set_option_str(handle, "target-trc", "bt.1886");
+        let _ = lib.set_option_str(handle, "tone-mapping", "mobius");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = lib.set_option_str(handle, "vo", "gpu-next");
+        let _ = lib.set_option_str(handle, "gpu-api", "d3d11");
+        let _ = lib.set_option_str(handle, "hwdec", "auto-safe");
+        let _ = lib.set_option_str(handle, "target-colorspace-hint", "yes");
+        let _ = lib.set_option_str(handle, "tone-mapping", "spline");
+    }
     let _ = lib.set_option_str(handle, "hdr-compute-peak", "yes");
 
     let _ = lib.set_option_str(handle, "hr-seek", "yes");

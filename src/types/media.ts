@@ -4,6 +4,7 @@ export interface ToolStatus {
   mkvmerge: string | null;
   libmpv_available: boolean;
   libmpv_path: string | null;
+  hdr_passthrough_available: boolean;
 }
 
 export interface UpdateCheckResult {

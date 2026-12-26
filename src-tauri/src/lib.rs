@@ -12,6 +12,7 @@ mod mpv_ffi;
 mod mpv_mac_gl;
 mod mpv_player;
 #[cfg(not(target_os = "macos"))]
+#[cfg_attr(target_os = "linux", path = "mpv_linux.rs")]
 mod mpv_view;
 mod preview_proxy;
 mod project;
@@ -346,6 +347,9 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("无法打开资源管理器: {e}"))?;
     }
+    #[cfg(target_os = "linux")]
+    tauri_plugin_opener::reveal_item_in_dir(&path)
+        .map_err(|e| format!("无法打开文件管理器: {e}"))?;
     Ok(())
 }
 
@@ -601,6 +605,10 @@ fn ai_cancel_tracking(state: State<'_, AppState>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // mpv embeds into an X11 window. Wayland sessions use XWayland.
+    #[cfg(target_os = "linux")]
+    gtk::gdk::set_allowed_backends("x11");
+
     let app_state = AppState {
         player: Arc::new(MpvPlayer::new()),
         exporter: Arc::new(ExportManager::new()),

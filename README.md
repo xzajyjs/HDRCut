@@ -16,7 +16,7 @@ featuring **SAM 2.1 Tiny Click-to-Track & Pixel-Accurate Silhouette Censoring**,
 [![Release](https://img.shields.io/github/v/release/xzajyjs/HDRCut?label=release&color=06b6d4)](https://github.com/xzajyjs/HDRCut/releases)
 [![License](https://img.shields.io/github/license/xzajyjs/HDRCut?color=06b6d4)](LICENSE)
 [![Build & Test](https://img.shields.io/github/actions/workflow/status/xzajyjs/HDRCut/ci.yml?branch=main&label=CI)](https://github.com/xzajyjs/HDRCut/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Windows%20x64-0ea5e9)](https://github.com/xzajyjs/HDRCut/releases)
+[![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Windows%20x64%20%7C%20Linux%20x64-0ea5e9)](https://github.com/xzajyjs/HDRCut/releases)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-10b981)](https://v2.tauri.app/)
 
 **English** · [简体中文](README.zh-CN.md)
@@ -66,7 +66,7 @@ HDRCut is engineered for both everyday **SDR** clips and massive **4K HDR (HDR10
 
 ## Quick Start
 
-Download the latest self-contained build from **[GitHub Releases](https://github.com/xzajyjs/HDRCut/releases)** — `libmpv`, `ffmpeg`, and `ffprobe` are already bundled inside (and compact AI models download on demand inside the app):
+Download your platform's installer from **[GitHub Releases](https://github.com/xzajyjs/HDRCut/releases)**. The macOS and Windows builds include `libmpv`, `ffmpeg`, and `ffprobe`. AI models download on demand.
 
 - **macOS (Apple Silicon `arm64`)**: `HDRCut-<version>-macos-arm64.dmg`
   - Drag `HDRCut.app` into `Applications`.
@@ -76,6 +76,10 @@ Download the latest self-contained build from **[GitHub Releases](https://github
     ```
 - **Windows (`x64` Portable)**: `HDRCut-<version>-windows-x64-portable.zip`
   - Unzip to any folder and double-click `HDRCut.exe` (uses the built-in Windows 10/11 Edge WebView2 runtime).
+- **Linux (Ubuntu 24.04, x86_64)**: `HDRCut-<version>-linux-amd64.deb`
+  - Run `sudo apt install ./HDRCut-<version>-linux-amd64.deb` to install HDRCut and its system dependencies.
+  - Use an X11 session or enable XWayland in your Wayland session. The OpenGL preview tone-maps HDR sources to SDR. If playback appears black on a virtual desktop, start the app with `HDRCUT_X11_SOFTWARE=1 hdrcut` to use X11 software rendering.
+  - Download a new `.deb` from Releases to update. Install `mkvtoolnix` if you use MKVToolNix workflows.
 
 ---
 
@@ -136,6 +140,7 @@ flowchart LR
 - **Rust** stable toolchain (`rustup`)
 - **macOS**: `brew install mpv ffmpeg`
 - **Windows**: MSVC Build Tools + `libmpv-2.dll`, `ffmpeg.exe`, `ffprobe.exe` (auto-fetched by `scripts/fetch-windows-deps.sh`)
+- **Ubuntu 24.04**: `sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libmpv2 ffmpeg libgl1 libegl1 libgl1-mesa-dri`
 
 ### Run Locally
 
@@ -158,6 +163,9 @@ pnpm build:mac
 
 # Cross-compile Windows x64 portable bundle from macOS (requires cargo-xwin)
 pnpm build:win
+
+# Build the Linux x86_64 .deb on Ubuntu 24.04
+pnpm dlx @tauri-apps/cli@2.13.1 build --bundles deb -- --locked
 ```
 
 ---

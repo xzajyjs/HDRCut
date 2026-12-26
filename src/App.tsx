@@ -5620,6 +5620,7 @@ export function App() {
             onSetVolume={handleSetVolume}
             onSetSpeed={handleSetSpeed}
             onToggleHdr={handleToggleHdr}
+            hdrPassthroughAvailable={toolStatus?.hdr_passthrough_available ?? true}
             onCyclePreviewQuality={handleCyclePreviewQuality}
             onSelectPreviewAudio={handleSelectPreviewAudio}
             onSelectPreviewMix={handlePreviewMixedTrack}

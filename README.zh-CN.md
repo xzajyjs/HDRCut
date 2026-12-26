@@ -15,7 +15,7 @@
 [![Release](https://img.shields.io/github/v/release/xzajyjs/HDRCut?label=release&color=06b6d4)](https://github.com/xzajyjs/HDRCut/releases)
 [![License](https://img.shields.io/github/license/xzajyjs/HDRCut?color=06b6d4)](LICENSE)
 [![Build & Test](https://img.shields.io/github/actions/workflow/status/xzajyjs/HDRCut/ci.yml?branch=main&label=CI)](https://github.com/xzajyjs/HDRCut/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Windows%20x64-0ea5e9)](https://github.com/xzajyjs/HDRCut/releases)
+[![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Windows%20x64%20%7C%20Linux%20x64-0ea5e9)](https://github.com/xzajyjs/HDRCut/releases)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-10b981)](https://v2.tauri.app/)
 
 [English](README.md) · **简体中文**
@@ -65,7 +65,7 @@ HDRCut 同时面向日常 **SDR** 片段与超大容量 **4K HDR（HDR10 / HLG /
 
 ## 快速开始
 
-前往 **[GitHub Releases](https://github.com/xzajyjs/HDRCut/releases)** 下载对应平台的自包含成品包（均已内置 `libmpv`、`ffmpeg` 与 `ffprobe`，AI 识别追踪模型可在应用内按需下载）：
+前往 **[GitHub Releases](https://github.com/xzajyjs/HDRCut/releases)** 下载对应平台的安装包。macOS 和 Windows 包内置 `libmpv`、`ffmpeg` 与 `ffprobe`。AI 模型可在应用内按需下载。
 
 - **macOS（Apple Silicon `arm64`）**：`HDRCut-<version>-macos-arm64.dmg`
   - 打开镜像将 `HDRCut.app` 拖入「应用程序（Applications）」。
@@ -75,6 +75,10 @@ HDRCut 同时面向日常 **SDR** 片段与超大容量 **4K HDR（HDR10 / HLG /
     ```
 - **Windows（`x64` 绿色便携版）**：`HDRCut-<version>-windows-x64-portable.zip`
   - 解压至任意目录，双击运行 `HDRCut.exe` 即可（依赖 Windows 10/11 自带的 Edge WebView2 运行时）。
+- **Linux（Ubuntu 24.04，x86_64）**：`HDRCut-<version>-linux-amd64.deb`
+  - 运行 `sudo apt install ./HDRCut-<version>-linux-amd64.deb`，同时安装所需的系统依赖。
+  - 使用 X11 桌面，或在 Wayland 会话中启用 XWayland。OpenGL 预览会将 HDR 素材映射为 SDR。虚拟桌面播放黑屏时，可通过 `HDRCUT_X11_SOFTWARE=1 hdrcut` 启用 X11 软件渲染。
+  - 升级时从 Releases 下载新的 `.deb`。使用 MKVToolNix 相关功能时，请另装 `mkvtoolnix`。
 
 ---
 
@@ -135,6 +139,7 @@ flowchart LR
 - **Rust** stable 工具链
 - **macOS**：`brew install mpv ffmpeg`
 - **Windows**：MSVC Build Tools + `libmpv-2.dll`、`ffmpeg.exe`、`ffprobe.exe`（可通过 `scripts/fetch-windows-deps.sh` 自动获取）
+- **Ubuntu 24.04**：`sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libmpv2 ffmpeg libgl1 libegl1 libgl1-mesa-dri`
 
 ### 启动开发模式
 
@@ -157,6 +162,9 @@ pnpm build:mac
 
 # 从 macOS 交叉编译 Windows x64 便携包（需安装 cargo-xwin）
 pnpm build:win
+
+# 在 Ubuntu 24.04 上打包 Linux x86_64 .deb
+pnpm dlx @tauri-apps/cli@2.13.1 build --bundles deb -- --locked
 ```
 
 ---
